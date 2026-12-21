@@ -11,6 +11,7 @@ from typing import Any
 from nilabs import __version__
 from nilabs.client import NilabsClient, NilabsError
 from nilabs.config import load_config
+from nilabs.local_install import verify_local_weights
 
 AGENT_SKILL_TARGETS: dict[str, Path] = {
     "claude": Path(".claude/skills/nilabs/SKILL.md"),
@@ -20,16 +21,29 @@ AGENT_SKILL_TARGETS: dict[str, Path] = {
 }
 
 
+def read_local_entitlement(account: dict[str, Any] | None) -> tuple[bool | None, str | None]:
+    """Pull `local_entitled` / `local_expires_at` off a `/api/corridor/me` payload."""
+    if not isinstance(account, dict):
+        return None, None
+    entitled = account.get("local_entitled")
+    expires = account.get("local_expires_at")
+    entitled_out = entitled if isinstance(entitled, bool) else None
+    expires_out = expires if isinstance(expires, str) and expires.strip() else None
+    return entitled_out, expires_out
+
+
 def run_doctor(
     cfg_path: Path,
     *,
     home: Path | None = None,
     check_local: bool = True,
     check_cloud: bool = True,
+    models_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Inspect local runtime, engine reachability, cloud auth, and installed agent skills."""
+    """Inspect local runtime, engine reachability, cloud auth, entitlement, and local weights."""
     cfg = load_config(cfg_path)
     user_home = home or Path.home()
+    weights_dir = models_dir if models_dir is not None else user_home / ".nilabs" / "models"
 
     tools = {name: shutil.which(name) for name in ("nilabs", "uv", "pipx", "docker", "podman")}
     skills_installed = {
@@ -56,21 +70,43 @@ def run_doctor(
         "url": cfg.resolved_cloud_url(),
         "token_configured": bool(cloud_tok),
         "authenticated": False,
+        "local_entitled": None,
+        "local_expires_at": None,
     }
     if check_cloud and cloud_tok:
         client = NilabsClient(cfg.resolved_cloud_url(), execution="cloud", token=cloud_tok, timeout_s=8.0)
         try:
-            cloud_info["account"] = client.me()
+            account = client.me()
+            cloud_info["account"] = account
             cloud_info["authenticated"] = True
+            entitled, expires = read_local_entitlement(account)
+            cloud_info["local_entitled"] = entitled
+            cloud_info["local_expires_at"] = expires
         except NilabsError as exc:
             cloud_info["error"] = str(exc)
+
+    try:
+        weights = verify_local_weights(weights_dir)
+    except OSError as exc:
+        weights = {
+            "dest": str(weights_dir),
+            "verified": False,
+            "status": "missing",
+            "detail": str(exc),
+            "artifacts": [],
+        }
 
     ready_local = bool(local_info["reachable"])
     ready_cloud = bool(cloud_info["authenticated"])
     next_steps: list[str] = []
     if not ready_local and not ready_cloud:
         next_steps.append("For 3 free hosted cloud runs: nilabs auth --email you@company.com --create-key")
-        next_steps.append("For air-gapped local runs: start nil-corridor container on 127.0.0.1:8787 and run nilabs config set-local http://127.0.0.1:8787/api/corridor --token <token>")
+        next_steps.append(
+            "For air-gapped local runs: nilabs install-local, then start the nil-corridor container "
+            "and run nilabs config set-local http://127.0.0.1:8787/api/corridor"
+        )
+    if cloud_info.get("local_entitled") is True and not weights.get("verified"):
+        next_steps.append("Local entitlement is active but weights are not verified. Run: nilabs install-local")
     if not any(skills_installed.values()):
         next_steps.append("For AI agents (Claude/Cursor/Antigravity): nilabs install-agent all --apply")
 
@@ -83,6 +119,9 @@ def run_doctor(
         "platform": platform.platform(),
         "config_path": str(cfg_path),
         "allow_cloud_mcp": cfg.allow_cloud_mcp,
+        "local_entitled": cloud_info.get("local_entitled"),
+        "local_expires_at": cloud_info.get("local_expires_at"),
+        "local_weights": weights,
         "tools": tools,
         "agent_skills_installed": skills_installed,
         "local": local_info,

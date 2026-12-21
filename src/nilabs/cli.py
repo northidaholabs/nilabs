@@ -10,9 +10,17 @@ from typing import Any
 
 from nilabs import __version__
 from nilabs.agent_install import install_agent
-from nilabs.client import VALID_ENGINES, NilabsClient, NilabsError, normalize_engine
+from nilabs.client import (
+    LOCAL_BUNDLE_ENGINES,
+    VALID_ENGINES,
+    NilabsAPIError,
+    NilabsClient,
+    NilabsError,
+    normalize_engine,
+)
 from nilabs.config import DEFAULT_CLOUD_URL, DEFAULT_LOCAL_URL, default_config_path, load_config, save_config
-from nilabs.doctor import AGENT_SKILL_TARGETS, run_doctor
+from nilabs.doctor import AGENT_SKILL_TARGETS, read_local_entitlement, run_doctor
+from nilabs.local_install import default_models_dir, install_local_weights, verify_local_weights
 from nilabs.mcp_server import serve_stdio
 from nilabs.watch import watch_folder
 
@@ -23,9 +31,22 @@ def _print_json(doc: dict[str, Any]) -> None:
 
 def _cmd_status(args: argparse.Namespace, cfg_path: Path) -> int:
     cfg = load_config(cfg_path)
+    try:
+        weights = verify_local_weights(default_models_dir())
+    except OSError as exc:
+        weights = {
+            "dest": str(default_models_dir()),
+            "verified": False,
+            "status": "missing",
+            "detail": str(exc),
+            "artifacts": [],
+        }
     out: dict[str, Any] = {
         "config_path": str(cfg_path),
         "allow_cloud_mcp": cfg.allow_cloud_mcp,
+        "local_entitled": None,
+        "local_expires_at": None,
+        "local_weights": weights,
     }
     check_local = args.local or not args.cloud
     check_cloud = args.cloud or not args.local
@@ -42,13 +63,34 @@ def _cmd_status(args: argparse.Namespace, cfg_path: Path) -> int:
         url = cfg.resolved_cloud_url()
         tok = cfg.resolved_cloud_token()
         if not tok:
-            out["cloud"] = {"authenticated": False, "url": url}
+            out["cloud"] = {
+                "authenticated": False,
+                "url": url,
+                "local_entitled": None,
+                "local_expires_at": None,
+            }
         else:
             client = NilabsClient(url, execution="cloud", token=tok, timeout_s=10.0)
             try:
-                out["cloud"] = {"authenticated": True, "url": url, "account": client.me()}
+                account = client.me()
+                entitled, expires = read_local_entitlement(account)
+                out["local_entitled"] = entitled
+                out["local_expires_at"] = expires
+                out["cloud"] = {
+                    "authenticated": True,
+                    "url": url,
+                    "account": account,
+                    "local_entitled": entitled,
+                    "local_expires_at": expires,
+                }
             except NilabsError as exc:
-                out["cloud"] = {"authenticated": False, "url": url, "error": str(exc)}
+                out["cloud"] = {
+                    "authenticated": False,
+                    "url": url,
+                    "error": str(exc),
+                    "local_entitled": None,
+                    "local_expires_at": None,
+                }
 
     _print_json(out)
     return 0
@@ -143,6 +185,46 @@ def _cmd_config(args: argparse.Namespace, cfg_path: Path) -> int:
         _print_json({"ok": True, "local_url": cfg.local_url, "local_token_set": bool(cfg.local_token)})
         return 0
     return 2
+
+
+def _print_local_not_entitled(exc: NilabsAPIError) -> None:
+    body = exc.body if isinstance(exc.body, dict) else {}
+    message = body.get("message")
+    if not isinstance(message, str) or not message.strip():
+        message = "Local engine weights are not entitled or the entitlement has expired."
+    print(f"error: {' '.join(message.split())}", file=sys.stderr)
+    code = body.get("error")
+    if isinstance(code, str) and code.strip():
+        print(f"error_code: {' '.join(code.split())}", file=sys.stderr)
+    expires = body.get("local_expires_at")
+    if isinstance(expires, str) and expires.strip():
+        print(f"local_expires_at: {' '.join(expires.split())}", file=sys.stderr)
+    link = body.get("payment_link")
+    if isinstance(link, str) and link.strip():
+        print(f"payment_link: {' '.join(link.split())}", file=sys.stderr)
+
+
+def _cmd_install_local(args: argparse.Namespace, cfg_path: Path) -> int:
+    cfg = load_config(cfg_path)
+    token = cfg.resolved_cloud_token()
+    if not token:
+        print(
+            "error: install-local requires a saved nilc_ API key or session token. "
+            "Run `nilabs auth --email you@company.com --create-key`.",
+            file=sys.stderr,
+        )
+        return 2
+    dest = Path(args.dest).expanduser() if args.dest is not None else default_models_dir()
+    client = NilabsClient(cfg.resolved_cloud_url(), execution="cloud", token=token, timeout_s=300.0)
+    try:
+        result = install_local_weights(client, dest, engine=args.engine, dry_run=args.dry_run)
+    except NilabsAPIError as exc:
+        if exc.status == 403 or exc.body.get("error") == "local_not_entitled":
+            _print_local_not_entitled(exc)
+            return 1
+        raise
+    _print_json(result)
+    return 0
 
 
 def _cmd_run(args: argparse.Namespace, cfg_path: Path) -> int:
@@ -252,6 +334,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp = sub.add_parser("mcp", help="Run the stdio JSON-RPC 2.0 MCP server for local AI agents")
     p_mcp.add_argument("--poll-s", type=float, default=2.0, help="Job poll interval in seconds")
 
+    p_local = sub.add_parser(
+        "install-local",
+        help="Download entitled air-gapped engine weights (one command, hash-verified)",
+    )
+    p_local.add_argument(
+        "--dest",
+        default=None,
+        help="Directory for local weights (default: ~/.nilabs/models)",
+    )
+    p_local.add_argument(
+        "--engine",
+        choices=LOCAL_BUNDLE_ENGINES,
+        default="all",
+        help="Bundle to fetch (default: all)",
+    )
+    p_local.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show planned artifacts and target paths without writing files",
+    )
+
     p_doc = sub.add_parser("doctor", help="Verify local runtime, engine reachability, cloud auth, and agent skills")
     p_doc.add_argument("--no-network", action="store_true", help="Skip HTTP health/auth probes")
 
@@ -340,6 +443,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_auth(args, cfg_path)
         if args.cmd == "config":
             return _cmd_config(args, cfg_path)
+        if args.cmd == "install-local":
+            return _cmd_install_local(args, cfg_path)
         if args.cmd == "run":
             return _cmd_run(args, cfg_path)
         if args.cmd == "mcp":

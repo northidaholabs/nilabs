@@ -11,6 +11,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -27,6 +29,7 @@ JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 KEY_ID_RE = re.compile(r"^[a-f0-9]{12}$")
 
 VALID_ENGINES = ("corridor", "thermal_pv", "gpr", "sonar")
+LOCAL_BUNDLE_ENGINES = ("all", "corridor")
 ENGINE_ALIASES = {
     "corridor": "corridor",
     "laz": "corridor",
@@ -106,9 +109,47 @@ def _validate_http_url(url: str, label: str) -> urllib.parse.SplitResult:
     return parsed
 
 
+def _redact_url(url: str) -> str:
+    """Drop query and fragment so presigned credentials never land in errors."""
+    parts = urllib.parse.urlsplit(url)
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+
+
 def _allowed_upload_header(name: str) -> bool:
     low = name.strip().lower()
     return low == "content-type" or low.startswith("x-amz-")
+
+
+def _is_safe_artifact_url(url: str) -> bool:
+    """Presigned weight URLs must be https, except loopback HTTP used by local tests."""
+    parsed = urllib.parse.urlsplit(url)
+    if not parsed.hostname:
+        return False
+    scheme = parsed.scheme.lower()
+    if scheme == "https":
+        return True
+    return scheme == "http" and is_loopback_url(url)
+
+
+class _ArtifactRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow only safe artifact URLs and never forward Authorization."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        if not _is_safe_artifact_url(newurl):
+            raise NilabsError("refusing unsafe artifact redirect")
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            new_req.remove_header("Authorization")
+            new_req.unredirected_hdrs.pop("Authorization", None)
+        return new_req
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -287,6 +328,60 @@ class NilabsClient:
 
     def me(self) -> dict[str, Any]:
         return self._json_request("GET", "/me", auth=True)
+
+    def local_bundle(self, engine: str = "all") -> dict[str, Any]:
+        """GET /local-bundle for entitled air-gapped weight URLs.
+
+        Uses the saved Bearer token (nilc_ API key or session token). A 403 body
+        is raised as NilabsAPIError with the server payload intact.
+        """
+        key = engine.strip().lower()
+        if key not in LOCAL_BUNDLE_ENGINES:
+            allowed = ", ".join(LOCAL_BUNDLE_ENGINES)
+            raise NilabsError(f"unsupported local bundle engine {engine!r}; choose one of {allowed}")
+        query = urllib.parse.urlencode({"engine": key})
+        return self._json_request("GET", f"/local-bundle?{query}", auth=True)
+
+    def _download_request_headers(self, download_url: str) -> dict[str, str]:
+        headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}
+        # Presigned S3 URLs are cross-origin. Never attach the nilc_ bearer there.
+        if self.token and self._same_origin(download_url):
+            headers["Authorization"] = f"Bearer {self.token}"
+        return headers
+
+    @contextmanager
+    def open_download(self, download_url: str) -> Iterator[Any]:
+        """Open a streaming HTTP GET. Caller reads the body and closes via this context."""
+        _validate_http_url(download_url, "download")
+        if not _is_safe_artifact_url(download_url):
+            raise NilabsError(f"artifact url must use https: {_redact_url(download_url)!r}")
+        if self.execution == "local" and not is_loopback_url(download_url):
+            raise NilabsError(f"local execution refused off-box download_url: {_redact_url(download_url)!r}")
+        req = urllib.request.Request(
+            download_url,
+            headers=self._download_request_headers(download_url),
+            method="GET",
+        )
+        handlers: list[Any] = [_ArtifactRedirectHandler()]
+        if self.ssl_context is not None:
+            handlers.append(urllib.request.HTTPSHandler(context=self.ssl_context))
+        opener = urllib.request.build_opener(*handlers)
+        try:
+            resp = opener.open(req, timeout=self.timeout_s)
+        except urllib.error.HTTPError as exc:
+            raw_err = exc.read()
+            msg, err_doc = _parse_error(raw_err, exc.reason or f"HTTP {exc.code}")
+            raise NilabsAPIError(exc.code, msg, err_doc) from exc
+        except (urllib.error.URLError, http.client.HTTPException, OSError) as exc:
+            reason = getattr(exc, "reason", None)
+            detail = exc.__class__.__name__ if reason is None else str(reason)
+            if any(marker in detail for marker in ("?", "X-Amz-", "Signature=", "sig=")):
+                detail = exc.__class__.__name__
+            raise NilabsError(f"download failed for {_redact_url(download_url)}: {detail}") from exc
+        try:
+            yield resp
+        finally:
+            resp.close()
 
     def request_code(self, email: str) -> dict[str, Any]:
         return self._json_request("POST", "/code", {"email": email}, auth=False)
