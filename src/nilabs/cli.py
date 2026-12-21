@@ -62,6 +62,9 @@ def _cmd_auth(args: argparse.Namespace, cfg_path: Path) -> int:
     if not args.email:
         print("error: provide --email or --api-key", file=sys.stderr)
         return 2
+    if args.create_key and not (1 <= args.ttl_days <= 365):
+        print("error: --ttl-days must be between 1 and 365", file=sys.stderr)
+        return 2
 
     client = NilabsClient(cfg.resolved_cloud_url(), execution="cloud")
     code = args.code
@@ -74,11 +77,34 @@ def _cmd_auth(args: argparse.Namespace, cfg_path: Path) -> int:
     if not token:
         print("error: server did not return a bearer token", file=sys.stderr)
         return 1
+    if args.create_key:
+        authed = NilabsClient(cfg.resolved_cloud_url(), execution="cloud", token=str(token))
+        minted = authed.create_api_key(label=args.label or "", ttl_days=args.ttl_days)
+        api_key = minted.get("api_key")
+        if not api_key:
+            print("error: server did not return an api_key", file=sys.stderr)
+            return 1
+        cfg.cloud_token = str(api_key)
+        save_config(cfg, cfg_path)
+        _print_json(
+            {
+                "ok": True,
+                "mode": "api_key",
+                "key_id": minted.get("key_id"),
+                "label": minted.get("label"),
+                "expires_at": minted.get("expires_at"),
+                "email": verified.get("email"),
+                "remaining_runs": verified.get("remaining_runs"),
+                "config_path": str(cfg_path),
+            }
+        )
+        return 0
     cfg.cloud_token = str(token)
     save_config(cfg, cfg_path)
     _print_json(
         {
             "ok": True,
+            "mode": "session",
             "email": verified.get("email"),
             "remaining_runs": verified.get("remaining_runs"),
             "config_path": str(cfg_path),
@@ -179,6 +205,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_auth.add_argument("--email", help="Work email for 6-digit OTP sign-in")
     p_auth.add_argument("--code", help="6-digit verification code (omit to request a new code)")
+    p_auth.add_argument(
+        "--create-key",
+        action="store_true",
+        help="Mint and save a long-lived nilc_ API key (default 90 days) instead of a 12h session token",
+    )
+    p_auth.add_argument("--label", default="", help="Optional label for --create-key (e.g. 'workstation-agent')")
+    p_auth.add_argument(
+        "--ttl-days", type=int, default=90, help="Key lifetime in days for --create-key (1..365, default 90)"
+    )
     p_auth.add_argument("--api-key", help="Provisioned nilc_... partner API key")
 
     p_cfg = sub.add_parser("config", help="Manage local URL, tokens, and human-only cloud MCP policy")

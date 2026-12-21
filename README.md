@@ -20,7 +20,7 @@ nilabs config set-local http://127.0.0.1:8787/api/corridor --token <your-token>
 nilabs run corridor road_clip.laz --local --out ./out
 
 # Option B: Run explicitly on the hosted NILabs cloud GPU worker (3 free runs via email OTP)
-nilabs auth --email you@company.com
+nilabs auth --email you@company.com --create-key --label workstation
 nilabs run corridor road_clip.laz --cloud --out ./out
 ```
 

@@ -410,3 +410,67 @@ def test_cross_origin_redirect_strips_auth_and_blocks_file_scheme(tmp_path: Path
         target_srv.shutdown()
         target_srv.server_close()
         target_t.join(timeout=3.0)
+
+
+def test_auth_create_key_saves_long_lived_api_key(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    class AuthHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send(self, status: int, body: dict[str, Any]) -> None:
+            raw = json.dumps(body).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            if self.path == "/api/corridor/verify":
+                self._send(200, {"email": body["email"], "token": "sess_tok_1234567890123456", "remaining_runs": 3})
+                return
+            if self.path == "/api/corridor/keys":
+                assert self.headers.get("Authorization") == "Bearer sess_tok_1234567890123456"
+                self._send(
+                    201,
+                    {
+                        "key_id": "a1b2c3d4e5f6",
+                        "api_key": "nilc_long_lived_agent_key_123456",
+                        "label": body.get("label", ""),
+                        "expires_at": "2027-03-21T00:00:00Z",
+                    },
+                )
+                return
+            self._send(404, {"error": "not found"})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), AuthHandler)
+    t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    t.start()
+    _, port = srv.server_address[:2]
+    try:
+        cfg_path = tmp_path / "config.json"
+        save_config(NilabsConfig(cloud_url=f"http://127.0.0.1:{port}/api/corridor"), cfg_path)
+        rc = cli_main(
+            [
+                "--config",
+                str(cfg_path),
+                "auth",
+                "--email",
+                "agent@example.com",
+                "--code",
+                "123456",
+                "--create-key",
+                "--label",
+                "workstation",
+            ]
+        )
+        assert rc == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["mode"] == "api_key" and out["key_id"] == "a1b2c3d4e5f6"
+        assert load_config(cfg_path).cloud_token == "nilc_long_lived_agent_key_123456"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=3.0)
