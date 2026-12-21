@@ -12,21 +12,38 @@ Works on **Windows, macOS (Apple Silicon & Intel), and Linux** with zero third-p
 ## Quickstart
 
 ```bash
-# Install
-pipx install nilabs   # or: uvx nilabs --help
+# 1-line install (Linux / macOS)
+curl -fsSL https://northidaholabs.com/install.sh | sh
+
+# 1-line install (Windows PowerShell — also creates Desktop\NILabs watch-folder launchers)
+irm https://northidaholabs.com/install.ps1 | iex
+
+# Or install directly via pipx / uv
+pipx install git+https://github.com/northidaholabs/nilabs.git
+
+# Self-test runtime, local engine, cloud auth, and agent skills
+nilabs doctor
 
 # Option A: Run strictly on your local air-gapped NILabs container
 nilabs config set-local http://127.0.0.1:8787/api/corridor --token <your-token>
 nilabs run corridor road_clip.laz --local --out ./out
 
 # Option B: Run explicitly on the hosted NILabs cloud GPU worker (3 free runs via email OTP)
-nilabs auth --email you@company.com
+nilabs auth --email you@company.com --create-key --label workstation
 nilabs run corridor road_clip.laz --cloud --out ./out
+
+# Option C: Zero-CLI drop folder for CAD techs (moves outputs to Outbox, processed/failed in Inbox)
+nilabs watch corridor ~/NILabs/Inbox --out ~/NILabs/Outbox --local
 ```
 
 ## Using with Local AI Agents (Claude Code, Cursor, Antigravity, Ollama)
 
-Register `nilabs mcp` as a stdio MCP server and copy `skill/SKILL.md` into your agent's skills directory.
+One command installs `SKILL.md` and prints the exact MCP registration snippet:
+```bash
+nilabs install-agent all --apply
+claude mcp add nilabs -- nilabs mcp
+```
+Or point any agent at the hosted skill: `https://northidaholabs.com/skill.md`.
 
 ### Security Boundary
 - `nilabs_run_local` **never** falls back to the cloud.

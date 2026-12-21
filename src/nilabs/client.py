@@ -24,6 +24,7 @@ MAX_EXTRACT_BYTES = 8 * 1024 * 1024 * 1024  # 8 GiB decompression guard
 USER_AGENT = f"nilabs-cli/{__version__}"
 RECEIPT_SCHEMA = "nilabs-receipt/v1"
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+KEY_ID_RE = re.compile(r"^[a-f0-9]{12}$")
 
 VALID_ENGINES = ("corridor", "thermal_pv", "gpr", "sonar")
 ENGINE_ALIASES = {
@@ -297,6 +298,17 @@ class NilabsClient:
             {"email": email, "code": code, "return_token": True},
             auth=False,
         )
+
+    def create_api_key(self, *, label: str = "", ttl_days: int = 90) -> dict[str, Any]:
+        return self._json_request("POST", "/keys", {"label": label, "ttl_days": ttl_days}, auth=True)
+
+    def list_api_keys(self) -> dict[str, Any]:
+        return self._json_request("GET", "/keys", auth=True)
+
+    def revoke_api_key(self, key_id: str) -> dict[str, Any]:
+        if not KEY_ID_RE.fullmatch(key_id):
+            raise NilabsError(f"invalid key_id: {key_id!r}")
+        return self._json_request("DELETE", f"/keys/{urllib.parse.quote(key_id, safe='')}", auth=True)
 
     def _upload_file(self, upload_url: str, file_path: Path, extra_headers: dict[str, str] | None = None) -> None:
         parsed = _validate_http_url(upload_url, "upload")
