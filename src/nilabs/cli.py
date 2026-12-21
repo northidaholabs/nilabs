@@ -1,0 +1,242 @@
+"""Command-line interface for NILabs (`nilabs`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from nilabs import __version__
+from nilabs.client import VALID_ENGINES, NilabsClient, NilabsError, normalize_engine
+from nilabs.config import DEFAULT_CLOUD_URL, DEFAULT_LOCAL_URL, default_config_path, load_config, save_config
+from nilabs.mcp_server import serve_stdio
+
+
+def _print_json(doc: dict[str, Any]) -> None:
+    print(json.dumps(doc, indent=2))
+
+
+def _cmd_status(args: argparse.Namespace, cfg_path: Path) -> int:
+    cfg = load_config(cfg_path)
+    out: dict[str, Any] = {
+        "config_path": str(cfg_path),
+        "allow_cloud_mcp": cfg.allow_cloud_mcp,
+    }
+    check_local = args.local or not args.cloud
+    check_cloud = args.cloud or not args.local
+
+    if check_local:
+        url = cfg.resolved_local_url()
+        client = NilabsClient(url, execution="local", token=cfg.resolved_local_token(), timeout_s=5.0)
+        try:
+            out["local"] = {"reachable": True, "url": url, "health": client.health()}
+        except NilabsError as exc:
+            out["local"] = {"reachable": False, "url": url, "error": str(exc)}
+
+    if check_cloud:
+        url = cfg.resolved_cloud_url()
+        tok = cfg.resolved_cloud_token()
+        if not tok:
+            out["cloud"] = {"authenticated": False, "url": url}
+        else:
+            client = NilabsClient(url, execution="cloud", token=tok, timeout_s=10.0)
+            try:
+                out["cloud"] = {"authenticated": True, "url": url, "account": client.me()}
+            except NilabsError as exc:
+                out["cloud"] = {"authenticated": False, "url": url, "error": str(exc)}
+
+    _print_json(out)
+    return 0
+
+
+def _cmd_auth(args: argparse.Namespace, cfg_path: Path) -> int:
+    cfg = load_config(cfg_path)
+    if args.api_key:
+        cfg.cloud_token = args.api_key.strip()
+        save_config(cfg, cfg_path)
+        _print_json({"ok": True, "mode": "api_key", "config_path": str(cfg_path)})
+        return 0
+
+    if not args.email:
+        print("error: provide --email or --api-key", file=sys.stderr)
+        return 2
+
+    client = NilabsClient(cfg.resolved_cloud_url(), execution="cloud")
+    code = args.code
+    if not code:
+        client.request_code(args.email)
+        print(f"Sent 6-digit verification code to {args.email}.", file=sys.stderr)
+        code = input("Enter 6-digit code: ").strip()
+    verified = client.verify_code(args.email, code)
+    token = verified.get("token")
+    if not token:
+        print("error: server did not return a bearer token", file=sys.stderr)
+        return 1
+    cfg.cloud_token = str(token)
+    save_config(cfg, cfg_path)
+    _print_json(
+        {
+            "ok": True,
+            "email": verified.get("email"),
+            "remaining_runs": verified.get("remaining_runs"),
+            "config_path": str(cfg_path),
+        }
+    )
+    return 0
+
+
+def _cmd_config(args: argparse.Namespace, cfg_path: Path) -> int:
+    cfg = load_config(cfg_path)
+    if args.config_cmd == "show":
+        _print_json(
+            {
+                "config_path": str(cfg_path),
+                "local_url": cfg.resolved_local_url(),
+                "local_token_set": bool(cfg.resolved_local_token()),
+                "cloud_url": cfg.resolved_cloud_url(),
+                "cloud_token_set": bool(cfg.resolved_cloud_token()),
+                "allow_cloud_mcp": cfg.allow_cloud_mcp,
+            }
+        )
+        return 0
+    if args.config_cmd == "set-cloud-mcp":
+        cfg.allow_cloud_mcp = args.value == "true"
+        save_config(cfg, cfg_path)
+        _print_json({"ok": True, "allow_cloud_mcp": cfg.allow_cloud_mcp, "config_path": str(cfg_path)})
+        return 0
+    if args.config_cmd == "set-local":
+        cfg.local_url = args.url.strip().rstrip("/")
+        if args.token is not None:
+            cfg.local_token = args.token.strip() or None
+        save_config(cfg, cfg_path)
+        _print_json({"ok": True, "local_url": cfg.local_url, "local_token_set": bool(cfg.local_token)})
+        return 0
+    return 2
+
+
+def _cmd_run(args: argparse.Namespace, cfg_path: Path) -> int:
+    cfg = load_config(cfg_path)
+    engine = normalize_engine(args.engine)
+    options: dict[str, Any] = {}
+    if engine == "corridor":
+        if args.include_curb:
+            options["include_curb"] = True
+        if args.cad_standard:
+            options["cad_standard"] = args.cad_standard
+
+    if args.local:
+        client = NilabsClient(
+            args.local_url or cfg.resolved_local_url(),
+            execution="local",
+            token=args.token or cfg.resolved_local_token(),
+        )
+    else:
+        token = args.token or cfg.resolved_cloud_token()
+        if not token:
+            print(
+                "error: cloud execution requires authentication. Run `nilabs auth --email <you@company.com>` or pass --token.",
+                file=sys.stderr,
+            )
+            return 2
+        client = NilabsClient(
+            args.cloud_url or cfg.resolved_cloud_url(),
+            execution="cloud",
+            token=token,
+        )
+
+    res = client.run(
+        engine,
+        Path(args.input_file).expanduser(),
+        Path(args.out).expanduser(),
+        options=options or None,
+        poll_s=args.poll_s,
+        timeout_s=args.timeout_s,
+    )
+    _print_json(res.to_dict())
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="nilabs",
+        description="NILabs (North Idaho Labs) CLI & MCP server for local air-gapped and optional cloud spatial-to-CAD processing.",
+    )
+    parser.add_argument("--version", action="version", version=f"nilabs {__version__}")
+    parser.add_argument(
+        "--config", type=Path, default=None, help=f"Config file path (default: {default_config_path()})"
+    )
+
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_status = sub.add_parser("status", help="Check local engine health and cloud account status")
+    p_status.add_argument("--local", action="store_true", help="Check local engine only")
+    p_status.add_argument("--cloud", action="store_true", help="Check cloud account only")
+
+    p_auth = sub.add_parser(
+        "auth", help="Authenticate for optional cloud runs (3 free runs via email OTP, or nilc_ API key)"
+    )
+    p_auth.add_argument("--email", help="Work email for 6-digit OTP sign-in")
+    p_auth.add_argument("--code", help="6-digit verification code (omit to request a new code)")
+    p_auth.add_argument("--api-key", help="Provisioned nilc_... partner API key")
+
+    p_cfg = sub.add_parser("config", help="Manage local URL, tokens, and human-only cloud MCP policy")
+    cfg_sub = p_cfg.add_subparsers(dest="config_cmd", required=True)
+    cfg_sub.add_parser("show", help="Show current configuration (tokens redacted)")
+    p_cmcp = cfg_sub.add_parser(
+        "set-cloud-mcp", help="Enable or disable cloud execution from MCP agents (default: false)"
+    )
+    p_cmcp.add_argument("value", choices=("true", "false"))
+    p_sloc = cfg_sub.add_parser("set-local", help="Configure local engine URL and optional Bearer token")
+    p_sloc.add_argument("url", help=f"Local API URL (e.g. {DEFAULT_LOCAL_URL})")
+    p_sloc.add_argument("--token", default=None, help="Bearer token for local engine")
+
+    p_run = sub.add_parser(
+        "run", help="Run a spatial engine explicitly on --local or --cloud (never silently falls back)"
+    )
+    p_run.add_argument("engine", choices=(*VALID_ENGINES, "bathy"), help="Engine to run")
+    p_run.add_argument("input_file", help="Path to sensor file (.laz, .jpg/.tif, .dzt/.dt1/.rd3, .csv/.xyz/.tif)")
+    target_grp = p_run.add_mutually_exclusive_group(required=True)
+    target_grp.add_argument("--local", action="store_true", help="Run strictly on the local air-gapped engine")
+    target_grp.add_argument("--cloud", action="store_true", help="Run explicitly on the hosted NILabs cloud GPU worker")
+    p_run.add_argument("--out", required=True, help="Output directory for deliverable ZIP and extracted DXF/QA/receipt")
+    p_run.add_argument("--local-url", default=None, help=f"Override local URL (default: {DEFAULT_LOCAL_URL})")
+    p_run.add_argument("--cloud-url", default=None, help=f"Override cloud URL (default: {DEFAULT_CLOUD_URL})")
+    p_run.add_argument("--token", default=None, help="Override Bearer token")
+    p_run.add_argument("--include-curb", action="store_true", help="Corridor only: include curb extraction")
+    p_run.add_argument(
+        "--cad-standard", choices=("nil", "ncs", "dot"), default=None, help="Corridor only: CAD layer standard"
+    )
+    p_run.add_argument("--poll-s", type=float, default=2.0, help="Job poll interval in seconds")
+    p_run.add_argument("--timeout-s", type=float, default=3600.0, help="Max wait time in seconds")
+
+    p_mcp = sub.add_parser("mcp", help="Run the stdio JSON-RPC 2.0 MCP server for local AI agents")
+    p_mcp.add_argument("--poll-s", type=float, default=2.0, help="Job poll interval in seconds")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    cfg_path = args.config or default_config_path()
+    try:
+        if args.cmd == "status":
+            return _cmd_status(args, cfg_path)
+        if args.cmd == "auth":
+            return _cmd_auth(args, cfg_path)
+        if args.cmd == "config":
+            return _cmd_config(args, cfg_path)
+        if args.cmd == "run":
+            return _cmd_run(args, cfg_path)
+        if args.cmd == "mcp":
+            return serve_stdio(config_path=cfg_path, poll_s=args.poll_s)
+    except (NilabsError, OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

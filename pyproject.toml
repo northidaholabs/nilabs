@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nilabs"
+version = "0.1.0"
+description = "NILabs (North Idaho Labs) zero-dependency CLI and MCP server for local air-gapped and optional cloud spatial-to-CAD processing (LiDAR, Thermal PV, GPR, Sonar)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+  {name = "Jim Coleman", email = "contact@northidaholabs.com"},
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://northidaholabs.com"
+Repository = "https://github.com/northidaholabs/nilabs"
+
+[project.scripts]
+nilabs = "nilabs.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
