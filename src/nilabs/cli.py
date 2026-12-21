@@ -9,9 +9,12 @@ from pathlib import Path
 from typing import Any
 
 from nilabs import __version__
+from nilabs.agent_install import install_agent
 from nilabs.client import VALID_ENGINES, NilabsClient, NilabsError, normalize_engine
 from nilabs.config import DEFAULT_CLOUD_URL, DEFAULT_LOCAL_URL, default_config_path, load_config, save_config
+from nilabs.doctor import AGENT_SKILL_TARGETS, run_doctor
 from nilabs.mcp_server import serve_stdio
+from nilabs.watch import watch_folder
 
 
 def _print_json(doc: dict[str, Any]) -> None:
@@ -249,7 +252,81 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp = sub.add_parser("mcp", help="Run the stdio JSON-RPC 2.0 MCP server for local AI agents")
     p_mcp.add_argument("--poll-s", type=float, default=2.0, help="Job poll interval in seconds")
 
+    p_doc = sub.add_parser("doctor", help="Verify local runtime, engine reachability, cloud auth, and agent skills")
+    p_doc.add_argument("--no-network", action="store_true", help="Skip HTTP health/auth probes")
+
+    p_watch = sub.add_parser(
+        "watch", help="Watch an inbox folder for sensor files and auto-export DXF/QA deliverables to outbox"
+    )
+    p_watch.add_argument("engine", choices=(*VALID_ENGINES, "bathy"), help="Engine to run")
+    p_watch.add_argument("inbox", help="Folder to watch for incoming sensor files")
+    p_watch.add_argument("--out", required=True, help="Outbox folder for extracted deliverables")
+    w_grp = p_watch.add_mutually_exclusive_group(required=True)
+    w_grp.add_argument("--local", action="store_true", help="Run strictly on the local air-gapped engine")
+    w_grp.add_argument("--cloud", action="store_true", help="Run explicitly on the hosted NILabs cloud GPU worker")
+    p_watch.add_argument("--local-url", default=None, help=f"Override local URL (default: {DEFAULT_LOCAL_URL})")
+    p_watch.add_argument("--cloud-url", default=None, help=f"Override cloud URL (default: {DEFAULT_CLOUD_URL})")
+    p_watch.add_argument("--token", default=None, help="Override Bearer token")
+    p_watch.add_argument("--include-curb", action="store_true", help="Corridor only: include curb extraction")
+    p_watch.add_argument(
+        "--cad-standard", choices=("nil", "ncs", "dot"), default=None, help="Corridor only: CAD layer standard"
+    )
+    p_watch.add_argument("--interval-s", type=float, default=5.0, help="Folder scan interval in seconds")
+    p_watch.add_argument("--once", action="store_true", help="Process current inbox files once and exit")
+    p_watch.add_argument("--poll-s", type=float, default=2.0, help="Job poll interval in seconds")
+    p_watch.add_argument("--timeout-s", type=float, default=3600.0, help="Max wait time per file in seconds")
+
+    p_agent = sub.add_parser(
+        "install-agent", help="Install NILabs SKILL.md and print MCP config for Claude Code, Cursor, or Antigravity"
+    )
+    p_agent.add_argument(
+        "target",
+        choices=(*AGENT_SKILL_TARGETS.keys(), "all"),
+        default="all",
+        nargs="?",
+        help="Target agent host (default: all)",
+    )
+    p_agent.add_argument("--apply", action="store_true", help="Write SKILL.md files (dry-run by default)")
+
     return parser
+
+
+def _cmd_watch(args: argparse.Namespace, cfg_path: Path) -> int:
+    cfg = load_config(cfg_path)
+    engine = normalize_engine(args.engine)
+    options: dict[str, Any] = {}
+    if engine == "corridor":
+        if args.include_curb:
+            options["include_curb"] = True
+        if args.cad_standard:
+            options["cad_standard"] = args.cad_standard
+    if args.local:
+        client = NilabsClient(
+            args.local_url or cfg.resolved_local_url(),
+            execution="local",
+            token=args.token or cfg.resolved_local_token(),
+        )
+    else:
+        token = args.token or cfg.resolved_cloud_token()
+        if not token:
+            print(
+                "error: cloud watch requires authentication. Run `nilabs auth --email <you@company.com> --create-key` or pass --token.",
+                file=sys.stderr,
+            )
+            return 2
+        client = NilabsClient(args.cloud_url or cfg.resolved_cloud_url(), execution="cloud", token=token)
+    watch_folder(
+        engine,
+        Path(args.inbox).expanduser(),
+        Path(args.out).expanduser(),
+        client,
+        options=options or None,
+        interval_s=args.interval_s,
+        once=args.once,
+        poll_s=args.poll_s,
+        timeout_s=args.timeout_s,
+    )
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -267,6 +344,14 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_run(args, cfg_path)
         if args.cmd == "mcp":
             return serve_stdio(config_path=cfg_path, poll_s=args.poll_s)
+        if args.cmd == "doctor":
+            _print_json(run_doctor(cfg_path, check_local=not args.no_network, check_cloud=not args.no_network))
+            return 0
+        if args.cmd == "watch":
+            return _cmd_watch(args, cfg_path)
+        if args.cmd == "install-agent":
+            _print_json(install_agent(args.target, apply=args.apply))
+            return 0
     except (NilabsError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
