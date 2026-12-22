@@ -55,3 +55,6 @@ Or point any agent at the hosted skill: `https://northidaholabs.com/skill.md`.
 
 ## Claim Honesty
 All NILabs outputs are CAD drafting and triage aids meant for review by a licensed surveyor, hydrographer, thermographer, or SUE engineer — not a sealed survey or certified audit.
+
+## License
+The Apache-2.0 license applies only to the `nilabs` CLI client. North Idaho Labs' trained model weights and local engine are proprietary and covered by a separate commercial license.
