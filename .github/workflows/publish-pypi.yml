@@ -3,6 +3,9 @@ name: Publish to PyPI
 on:
   release:
     types: [published]
+  push:
+    tags:
+      - "v*"
   workflow_dispatch:
 
 jobs:
@@ -15,6 +18,21 @@ jobs:
           python-version: "3.12"
       - name: Install test and build tools
         run: python -m pip install pytest ruff build twine
+      - name: Check tag matches package version
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          python - <<'PY'
+          import os
+          import tomllib
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          expected = f"v{version}"
+          if tag != expected:
+              raise SystemExit(f"tag {tag} does not match package version {version} (expected {expected})")
+          print(f"publishing {version} from {tag}")
+          PY
       - name: Lint
         run: ruff check src tests
       - name: Test

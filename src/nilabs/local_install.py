@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from nilabs.client import DOWNLOAD_CHUNK_BYTES, LOCAL_BUNDLE_ENGINES, NilabsClient, NilabsError
+from nilabs.client import DOWNLOAD_CHUNK_BYTES, LOCAL_BUNDLE_ENGINES, NilabsClient, NilabsError, normalize_engine
 from nilabs.config import DEFAULT_LOCAL_URL, is_loopback_url
 
 LATEST_SCHEMA = "nilabs-local-weights/v1"
@@ -143,7 +143,14 @@ def _require_url(value: Any) -> str:
 
 def plan_local_install(bundle: dict[str, Any], dest: Path, *, engine: str) -> list[PlannedArtifact]:
     """Validate a local-bundle document and return install targets. Does not write."""
-    key = engine.strip().lower()
+    raw_key = engine.strip().lower()
+    if raw_key == "all":
+        key = "all"
+    else:
+        try:
+            key = normalize_engine(raw_key)
+        except ValueError:
+            key = raw_key
     if key not in LOCAL_BUNDLE_ENGINES:
         allowed = ", ".join(LOCAL_BUNDLE_ENGINES)
         raise NilabsError(f"unsupported local bundle engine {engine!r}; choose one of {allowed}")
@@ -465,19 +472,29 @@ def install_local_weights(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Download, verify, and publish a local-bundle. `--dry-run` writes nothing."""
-    bundle = client.local_bundle(engine)
-    planned = plan_local_install(bundle, dest, engine=engine)
+    raw_engine = engine.strip().lower()
+    if raw_engine == "all":
+        bundle_engine = "all"
+    else:
+        try:
+            bundle_engine = normalize_engine(raw_engine)
+        except ValueError as exc:
+            raise NilabsError(str(exc)) from exc
+    bundle = client.local_bundle(bundle_engine)
+    planned = plan_local_install(bundle, dest, engine=bundle_engine)
     root = destination_root(dest)
     report: dict[str, Any] = {
         "ok": True,
         "dry_run": dry_run,
-        "engine": engine.strip().lower(),
+        "engine": bundle_engine,
         "dest": str(root),
         "local_entitled": True,
         "local_expires_at": bundle.get("local_expires_at") if isinstance(bundle.get("local_expires_at"), str) else None,
         "artifacts": [art.to_dict() for art in planned],
         "launch_command": launch_command(root),
         "config_command": config_set_local_command(),
+        "onnx_command": f"nilabs onnx inspect --dir {root / 'onnx'}",
+        "zero_docker_onnx": True,
     }
     if dry_run:
         return report
