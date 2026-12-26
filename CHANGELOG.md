@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.2.1
+
+- Add `nilabs install-local --engine nilm` for SHA-256 verified download and atomic unpack of buyer-watermarked `.nilm` weights + Ed25519-signed `nilabs.lic` directly into PointCloudCraft (`~/.local/share/pointcloudcraft/models/`) and `~/.config/nilabs/nilabs.lic` (`0600`).
+- Reject plaintext `.onnx`/`.pt`/`.pth` files, symlinks, or traversal paths inside `.nilm` bundles before writing, and handle `202` pending fulfillment cleanly.
+
 ## 0.2.0
 
 - Add the `canopy` engine (aliases `forestry`, `canopylift-3d`) for CanopyLift-3D forestry workflows.
