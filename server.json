@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
   "name": "com.northidaholabs/nilabs",
   "title": "NILabs Spatial-to-CAD Engine",
-  "description": "Deterministic local air-gapped and optional cloud spatial-to-CAD processing for LiDAR corridors, thermal solar PV, GPR subsurface utilities, and sonar bathymetry.",
-  "version": "0.1.0",
+  "description": "Deterministic local air-gapped and optional cloud spatial processing for LiDAR corridors, forestry canopy, thermal solar PV, GPR subsurface utilities, and sonar bathymetry.",
+  "version": "0.2.0",
   "websiteUrl": "https://northidaholabs.com",
   "repository": {
     "url": "https://github.com/northidaholabs/nilabs",
@@ -13,7 +13,7 @@
     {
       "registryType": "pypi",
       "identifier": "nilabs",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "transport": {
         "type": "stdio"
       },

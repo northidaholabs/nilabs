@@ -11,17 +11,31 @@ from typing import Any
 from nilabs import __version__
 from nilabs.agent_install import install_agent
 from nilabs.client import (
+    ENGINE_CHOICES,
     LOCAL_BUNDLE_ENGINES,
-    VALID_ENGINES,
     NilabsAPIError,
     NilabsClient,
     NilabsError,
     normalize_engine,
 )
-from nilabs.config import DEFAULT_CLOUD_URL, DEFAULT_LOCAL_URL, default_config_path, load_config, save_config
+from nilabs.config import (
+    DEFAULT_CLOUD_URL,
+    DEFAULT_LOCAL_URL,
+    default_config_path,
+    is_loopback_url,
+    load_config,
+    save_config,
+)
 from nilabs.doctor import AGENT_SKILL_TARGETS, read_local_entitlement, run_doctor
 from nilabs.local_install import default_models_dir, install_local_weights, verify_local_weights
 from nilabs.mcp_server import serve_stdio
+from nilabs.onnx_support import (
+    default_onnx_dir,
+    infer_onnx_bundle,
+    inspect_onnx_bundle,
+    onnx_status,
+    verify_onnx_bundle,
+)
 from nilabs.watch import watch_folder
 
 
@@ -227,15 +241,36 @@ def _cmd_install_local(args: argparse.Namespace, cfg_path: Path) -> int:
     return 0
 
 
-def _cmd_run(args: argparse.Namespace, cfg_path: Path) -> int:
-    cfg = load_config(cfg_path)
-    engine = normalize_engine(args.engine)
+def _run_options(args: argparse.Namespace, engine: str) -> dict[str, Any]:
     options: dict[str, Any] = {}
     if engine == "corridor":
         if args.include_curb:
             options["include_curb"] = True
         if args.cad_standard:
             options["cad_standard"] = args.cad_standard
+    adapter = getattr(args, "adapter", None)
+    if adapter:
+        options["adapter"] = adapter
+    return options
+
+
+def _local_client(cfg_path: Path, *, url: str | None, token: str | None, timeout_s: float = 60.0) -> NilabsClient:
+    cfg = load_config(cfg_path)
+    local_url = url or cfg.resolved_local_url()
+    if not is_loopback_url(local_url):
+        raise NilabsError(f"local execution requires a loopback URL; got {local_url!r}")
+    return NilabsClient(
+        local_url,
+        execution="local",
+        token=token or cfg.resolved_local_token(),
+        timeout_s=timeout_s,
+    )
+
+
+def _cmd_run(args: argparse.Namespace, cfg_path: Path) -> int:
+    cfg = load_config(cfg_path)
+    engine = normalize_engine(args.engine)
+    options = _run_options(args, engine)
 
     if args.local:
         client = NilabsClient(
@@ -267,6 +302,86 @@ def _cmd_run(args: argparse.Namespace, cfg_path: Path) -> int:
     )
     _print_json(res.to_dict())
     return 0
+
+
+def _load_json_object(path: Path, label: str) -> dict[str, Any]:
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise NilabsError(f"cannot read {label}: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise NilabsError(f"{label} must be a JSON object")
+    return doc
+
+
+def _load_qa_flags(path: Path | None) -> list[dict[str, Any]] | dict[str, Any] | None:
+    if path is None:
+        return None
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise NilabsError(f"cannot read qa_flags: {exc}") from exc
+    if isinstance(doc, dict) or isinstance(doc, list):
+        return doc
+    raise NilabsError("qa_flags must be a JSON object or list")
+
+
+def _cmd_local_adapt(args: argparse.Namespace, cfg_path: Path) -> int:
+    if not args.local:
+        print("error: local-adapt is local-only. Pass --local.", file=sys.stderr)
+        return 2
+    receipt = _load_json_object(Path(args.receipt).expanduser(), "receipt")
+    extra: dict[str, Any] = {}
+    for key in ("steps", "lr", "kl_weight", "min_margin_gain", "max_bg_kl_mean", "max_bg_kl_max", "max_bg_prob_shift", "scope", "seed", "device"):
+        value = getattr(args, key, None)
+        if value is not None:
+            extra[key] = value
+    client = _local_client(cfg_path, url=args.local_url, token=args.token, timeout_s=args.timeout_s)
+    try:
+        result = client.local_adapt(
+            receipt=receipt,
+            job_id=args.job_id,
+            cloud_path=str(Path(args.cloud_path).expanduser()) if args.cloud_path else None,
+            qa_flags=_load_qa_flags(Path(args.qa_flags).expanduser() if args.qa_flags else None),
+            adapter_name=args.adapter_name,
+            activate=not args.no_activate,
+            job_type=args.engine,
+            extra=extra or None,
+        )
+    except NilabsAPIError as exc:
+        _print_json({"ok": False, "status": exc.status, "error": exc.message, "body": exc.body})
+        return 1
+    _print_json(result)
+    return 0 if result.get("ok", True) is not False else 1
+
+
+def _cmd_adapters(args: argparse.Namespace, cfg_path: Path) -> int:
+    if not args.local:
+        print("error: adapters listing is local-only. Pass --local.", file=sys.stderr)
+        return 2
+    client = _local_client(cfg_path, url=args.local_url, token=args.token, timeout_s=10.0)
+    _print_json(client.list_adapters())
+    return 0
+
+
+def _cmd_onnx(args: argparse.Namespace) -> int:
+    bundle = Path(args.dir).expanduser() if args.dir else default_onnx_dir()
+    if args.onnx_cmd == "status":
+        _print_json(onnx_status(default_models_dir()))
+        return 0
+    if args.onnx_cmd == "inspect":
+        _print_json(inspect_onnx_bundle(bundle))
+        return 0
+    if args.onnx_cmd == "verify":
+        _print_json(verify_onnx_bundle(bundle))
+        return 0
+    if args.onnx_cmd == "infer":
+        if not args.input:
+            print("error: onnx infer requires --input", file=sys.stderr)
+            return 2
+        _print_json(infer_onnx_bundle(bundle, Path(args.input).expanduser(), branch=args.branch))
+        return 0
+    return 2
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -315,8 +430,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser(
         "run", help="Run a spatial engine explicitly on --local or --cloud (never silently falls back)"
     )
-    p_run.add_argument("engine", choices=(*VALID_ENGINES, "bathy"), help="Engine to run")
-    p_run.add_argument("input_file", help="Path to sensor file (.laz, .jpg/.tif, .dzt/.dt1/.rd3, .csv/.xyz/.tif)")
+    p_run.add_argument("engine", choices=ENGINE_CHOICES, help="Engine to run")
+    p_run.add_argument(
+        "input_file",
+        help="Path to sensor file (.laz, .jpg/.tif, .dzt/.dt1/.rd3, .csv/.xyz/.tif)",
+    )
     target_grp = p_run.add_mutually_exclusive_group(required=True)
     target_grp.add_argument("--local", action="store_true", help="Run strictly on the local air-gapped engine")
     target_grp.add_argument("--cloud", action="store_true", help="Run explicitly on the hosted NILabs cloud GPU worker")
@@ -327,6 +445,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--include-curb", action="store_true", help="Corridor only: include curb extraction")
     p_run.add_argument(
         "--cad-standard", choices=("nil", "ncs", "dot"), default=None, help="Corridor only: CAD layer standard"
+    )
+    p_run.add_argument(
+        "--adapter",
+        default=None,
+        help="Corridor or canopy local-adapt adapter name, or 'none' to skip the active adapter",
     )
     p_run.add_argument("--poll-s", type=float, default=2.0, help="Job poll interval in seconds")
     p_run.add_argument("--timeout-s", type=float, default=3600.0, help="Max wait time in seconds")
@@ -345,7 +468,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_local.add_argument(
         "--engine",
-        choices=LOCAL_BUNDLE_ENGINES,
+        choices=(*LOCAL_BUNDLE_ENGINES, "forestry"),
         default="all",
         help="Bundle to fetch (default: all)",
     )
@@ -361,7 +484,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch = sub.add_parser(
         "watch", help="Watch an inbox folder for sensor files and auto-export DXF/QA deliverables to outbox"
     )
-    p_watch.add_argument("engine", choices=(*VALID_ENGINES, "bathy"), help="Engine to run")
+    p_watch.add_argument("engine", choices=ENGINE_CHOICES, help="Engine to run")
     p_watch.add_argument("inbox", help="Folder to watch for incoming sensor files")
     p_watch.add_argument("--out", required=True, help="Outbox folder for extracted deliverables")
     w_grp = p_watch.add_mutually_exclusive_group(required=True)
@@ -373,6 +496,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--include-curb", action="store_true", help="Corridor only: include curb extraction")
     p_watch.add_argument(
         "--cad-standard", choices=("nil", "ncs", "dot"), default=None, help="Corridor only: CAD layer standard"
+    )
+    p_watch.add_argument(
+        "--adapter",
+        default=None,
+        help="Corridor or canopy local-adapt adapter name, or 'none' to skip the active adapter",
     )
     p_watch.add_argument("--interval-s", type=float, default=5.0, help="Folder scan interval in seconds")
     p_watch.add_argument("--once", action="store_true", help="Process current inbox files once and exit")
@@ -391,18 +519,56 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_agent.add_argument("--apply", action="store_true", help="Write SKILL.md files (dry-run by default)")
 
+    p_adapt = sub.add_parser(
+        "local-adapt",
+        help="Run zero-cloud 1-click local adaptation from PointCloudCraft QA receipts",
+    )
+    p_adapt.add_argument("--local", action="store_true", required=True, help="Required: adaptation never leaves this machine")
+    p_adapt.add_argument("--receipt", required=True, help="Path to PointCloudCraft receipt.json with A/R decisions")
+    p_adapt.add_argument("--qa-flags", default=None, help="Optional qa_flags.json with world XYZ for reviewed features")
+    p_adapt.add_argument("--job-id", default=None, help="Completed local job id whose cloud is still on disk")
+    p_adapt.add_argument("--cloud-path", default=None, help="Local .las/.laz path when adapting without a job id")
+    p_adapt.add_argument("--engine", choices=("corridor", "canopy", "forestry"), default=None, help="Adapter family")
+    p_adapt.add_argument("--adapter-name", default=None, help="Adapter identifier written by the local engine")
+    p_adapt.add_argument("--no-activate", action="store_true", help="Write the adapter without making it active")
+    p_adapt.add_argument("--local-url", default=None, help=f"Override local URL (default: {DEFAULT_LOCAL_URL})")
+    p_adapt.add_argument("--token", default=None, help="Override local Bearer token")
+    p_adapt.add_argument("--timeout-s", type=float, default=600.0, help="Max wait time in seconds")
+    p_adapt.add_argument("--scope", choices=("head", "head_and_last"), default=None)
+    p_adapt.add_argument("--steps", type=int, default=None)
+    p_adapt.add_argument("--lr", type=float, default=None)
+    p_adapt.add_argument("--kl-weight", type=float, default=None)
+    p_adapt.add_argument("--min-margin-gain", type=float, default=None)
+    p_adapt.add_argument("--max-bg-kl-mean", type=float, default=None)
+    p_adapt.add_argument("--max-bg-kl-max", type=float, default=None)
+    p_adapt.add_argument("--max-bg-prob-shift", type=float, default=None)
+    p_adapt.add_argument("--device", choices=("auto", "cuda", "cpu"), default=None)
+    p_adapt.add_argument("--seed", type=int, default=None)
+
+    p_adapters = sub.add_parser("adapters", help="List local corridor and canopy adapters")
+    p_adapters.add_argument("--local", action="store_true", required=True, help="Required: adapters stay on the local engine")
+    p_adapters.add_argument("--local-url", default=None, help=f"Override local URL (default: {DEFAULT_LOCAL_URL})")
+    p_adapters.add_argument("--token", default=None, help="Override local Bearer token")
+
+    p_onnx = sub.add_parser("onnx", help="Inspect, verify, or run corridor ONNX graphs without Docker")
+    onnx_sub = p_onnx.add_subparsers(dest="onnx_cmd", required=True)
+    onnx_sub.add_parser("status", help="Report ONNX runtime availability and installed bundle hashes")
+    p_onnx_inspect = onnx_sub.add_parser("inspect", help="Validate model-manifest.json and ONNX SHA-256 hashes")
+    p_onnx_inspect.add_argument("--dir", default=None, help="ONNX bundle directory (default: ~/.nilabs/models/onnx)")
+    p_onnx_verify = onnx_sub.add_parser("verify", help="Inspect hashes and load ONNX Runtime sessions when installed")
+    p_onnx_verify.add_argument("--dir", default=None, help="ONNX bundle directory (default: ~/.nilabs/models/onnx)")
+    p_onnx_infer = onnx_sub.add_parser("infer", help="Run CPU ONNX inference on one BEV tile (.npy or .json)")
+    p_onnx_infer.add_argument("--dir", default=None, help="ONNX bundle directory (default: ~/.nilabs/models/onnx)")
+    p_onnx_infer.add_argument("--input", required=True, help="BEV tile as .npy or JSON float array")
+    p_onnx_infer.add_argument("--branch", choices=("both", "ground", "vert"), default="both")
+
     return parser
 
 
 def _cmd_watch(args: argparse.Namespace, cfg_path: Path) -> int:
     cfg = load_config(cfg_path)
     engine = normalize_engine(args.engine)
-    options: dict[str, Any] = {}
-    if engine == "corridor":
-        if args.include_curb:
-            options["include_curb"] = True
-        if args.cad_standard:
-            options["cad_standard"] = args.cad_standard
+    options = _run_options(args, engine)
     if args.local:
         client = NilabsClient(
             args.local_url or cfg.resolved_local_url(),
@@ -457,6 +623,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "install-agent":
             _print_json(install_agent(args.target, apply=args.apply))
             return 0
+        if args.cmd == "local-adapt":
+            return _cmd_local_adapt(args, cfg_path)
+        if args.cmd == "adapters":
+            return _cmd_adapters(args, cfg_path)
+        if args.cmd == "onnx":
+            return _cmd_onnx(args)
     except (NilabsError, OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

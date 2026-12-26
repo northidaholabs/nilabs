@@ -13,6 +13,7 @@ from nilabs.client import NilabsClient, NilabsError, normalize_engine
 
 ENGINE_EXTENSIONS: dict[str, tuple[str, ...]] = {
     "corridor": (".las", ".laz"),
+    "canopy": (".las", ".laz"),
     "thermal_pv": (".jpg", ".jpeg", ".tif", ".tiff", ".zip"),
     "gpr": (".dzt", ".dt1", ".rd3", ".png", ".jpg", ".jpeg"),
     "sonar": (".csv", ".xyz", ".tif", ".tiff", ".las", ".laz"),

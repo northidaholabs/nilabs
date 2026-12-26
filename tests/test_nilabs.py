@@ -188,7 +188,16 @@ def test_mcp_cloud_gate_blocks_by_default_and_local_roundtrip_works(tmp_path: Pa
 
         list_resp = handle_rpc_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, config_path=cfg_path)
         tool_names = {t["name"] for t in list_resp["result"]["tools"]}  # type: ignore[index]
-        assert tool_names == {"nilabs_status", "nilabs_run_local", "nilabs_run_cloud", "nilabs_read_receipt"}
+        assert tool_names == {
+            "nilabs_status",
+            "nilabs_run_local",
+            "nilabs_run_cloud",
+            "nilabs_read_receipt",
+            "nilabs_local_adapt",
+            "nilabs_list_adapters",
+            "nilabs_onnx_status",
+            "nilabs_onnx_infer",
+        }
 
         # 2. Prompt-injection protection: nilabs_run_cloud MUST be refused when allow_cloud_mcp=False
         cloud_call = handle_rpc_message(

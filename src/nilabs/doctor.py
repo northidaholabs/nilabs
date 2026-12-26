@@ -9,9 +9,10 @@ from pathlib import Path
 from typing import Any
 
 from nilabs import __version__
-from nilabs.client import NilabsClient, NilabsError
+from nilabs.client import CURRENT_CORRIDOR_MODEL, VALID_ENGINES, NilabsClient, NilabsError
 from nilabs.config import load_config
 from nilabs.local_install import verify_local_weights
+from nilabs.onnx_support import onnx_status
 
 AGENT_SKILL_TARGETS: dict[str, Path] = {
     "claude": Path(".claude/skills/nilabs/SKILL.md"),
@@ -95,6 +96,7 @@ def run_doctor(
             "detail": str(exc),
             "artifacts": [],
         }
+    onnx = onnx_status(weights_dir)
 
     ready_local = bool(local_info["reachable"])
     ready_cloud = bool(cloud_info["authenticated"])
@@ -122,6 +124,9 @@ def run_doctor(
         "local_entitled": cloud_info.get("local_entitled"),
         "local_expires_at": cloud_info.get("local_expires_at"),
         "local_weights": weights,
+        "engines": list(VALID_ENGINES),
+        "current_corridor_model": CURRENT_CORRIDOR_MODEL,
+        "onnx": onnx,
         "tools": tools,
         "agent_skills_installed": skills_installed,
         "local": local_info,

@@ -5,7 +5,7 @@ Security invariants:
 - `nilabs_run_cloud` is REFUSED unless `"allow_cloud_mcp": true` is explicitly set in
   `~/.config/nilabs/config.json` (via `nilabs config set-cloud-mcp true`).
 - `nilabs_read_receipt` only reads files named `receipt.json` (or ZIP members named
-  `receipt.json`) whose `schema == "nilabs-receipt/v1"` — never arbitrary JSON files.
+  `receipt.json`) whose `schema == "nilabs-receipt/v1"`. It never reads arbitrary JSON files.
 """
 
 from __future__ import annotations
@@ -17,8 +17,18 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from nilabs import __version__
-from nilabs.client import ENGINE_CAVEATS, RECEIPT_SCHEMA, VALID_ENGINES, NilabsClient, NilabsError, normalize_engine
+from nilabs.client import (
+    ENGINE_CAVEATS,
+    ENGINE_CHOICES,
+    RECEIPT_SCHEMA,
+    VALID_ENGINES,
+    NilabsClient,
+    NilabsError,
+    normalize_engine,
+)
 from nilabs.config import NilabsConfig, is_loopback_url, load_config
+from nilabs.local_install import default_models_dir
+from nilabs.onnx_support import infer_onnx_bundle, inspect_onnx_bundle, onnx_status, verify_onnx_bundle
 
 PROTOCOL_VERSION = "2024-11-05"
 
@@ -38,17 +48,17 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "nilabs_run_local",
         "description": (
-            "Run a NILabs spatial-to-CAD engine (corridor, thermal_pv, gpr, or sonar/bathy) "
-            "strictly on the local loopback engine container. Never uploads files to the cloud. "
-            "Returns compact JSON with output file paths (DXF, GeoJSON, CSV, QA HTML), SHA-256 receipt, and caveat."
+            "Run a NILabs spatial engine (corridor, canopy/forestry/CanopyLift-3D, thermal_pv, gpr, or sonar/bathy) "
+            "strictly on the local loopback engine. Never uploads files to the cloud. "
+            "Returns compact JSON with output file paths (DXF, GeoJSON, CSV, GeoPackage, LAS, QA HTML), SHA-256 receipt, and caveat."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "engine": {
                     "type": "string",
-                    "enum": [*VALID_ENGINES, "bathy"],
-                    "description": "Spatial engine: corridor (LiDAR), thermal_pv (Solar), gpr (Subsurface), sonar/bathy (Bathymetry).",
+                    "enum": list(ENGINE_CHOICES),
+                    "description": "Spatial engine: corridor (LiDAR), canopy/forestry (CanopyLift-3D), thermal_pv (Solar), gpr (Subsurface), sonar/bathy (Bathymetry).",
                 },
                 "input_path": {
                     "type": "string",
@@ -60,7 +70,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "options": {
                     "type": "object",
-                    "description": "Optional engine-specific boolean/preset options (e.g. include_curb, cad_standard).",
+                    "description": "Optional engine-specific options (e.g. include_curb, cad_standard, adapter).",
                 },
             },
             "required": ["engine", "input_path", "out_dir"],
@@ -79,8 +89,8 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "engine": {
                     "type": "string",
-                    "enum": [*VALID_ENGINES, "bathy"],
-                    "description": "Spatial engine: corridor, thermal_pv, gpr, or sonar/bathy.",
+                    "enum": list(ENGINE_CHOICES),
+                    "description": "Spatial engine: corridor, canopy/forestry, thermal_pv, gpr, or sonar/bathy.",
                 },
                 "input_path": {
                     "type": "string",
@@ -111,6 +121,68 @@ TOOLS: list[dict[str, Any]] = [
                 },
             },
             "required": ["path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "nilabs_local_adapt",
+        "description": (
+            "Run zero-cloud 1-click local adaptation on the loopback engine from a PointCloudCraft "
+            "receipt.json. Never contacts the cloud. Corridor adapters write *.adapt.pt; canopy adapters "
+            "write *.canopy.adapt.json. Fail-closed if the non-regression gate rejects the adapter."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "receipt_path": {"type": "string", "description": "Path to PointCloudCraft receipt.json."},
+                "qa_flags_path": {"type": "string", "description": "Optional qa_flags.json path."},
+                "job_id": {"type": "string", "description": "Completed local job id."},
+                "cloud_path": {"type": "string", "description": "Local .las/.laz path."},
+                "engine": {
+                    "type": "string",
+                    "enum": ["corridor", "canopy", "forestry"],
+                    "description": "Adapter family. Defaults from the job when job_id is set.",
+                },
+                "adapter_name": {"type": "string"},
+                "activate": {"type": "boolean", "description": "Activate the adapter after promotion (default true)."},
+            },
+            "required": ["receipt_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "nilabs_list_adapters",
+        "description": "List portable corridor and canopy adapters on the local loopback engine.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "nilabs_onnx_status",
+        "description": (
+            "Report zero-Docker ONNX bundle status for the current corridor model "
+            "(prod-v6.2-multiclass) and whether onnxruntime is installed."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bundle_dir": {"type": "string", "description": "Optional ONNX bundle directory to inspect."},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "nilabs_onnx_infer",
+        "description": (
+            "Run CPU ONNX inference on one corridor BEV tile without Docker. Requires optional onnxruntime. "
+            "Hash-verified model-manifest.json (nilabs-corridor-onnx/v1) must be present."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bundle_dir": {"type": "string"},
+                "input_path": {"type": "string", "description": "BEV tile .npy or JSON float array."},
+                "branch": {"type": "string", "enum": ["both", "ground", "vert"]},
+            },
+            "required": ["input_path"],
             "additionalProperties": False,
         },
     },
@@ -205,7 +277,89 @@ def dispatch_tool(
             "local": local_status,
             "cloud": cloud_status,
             "engines": list(VALID_ENGINES),
+            "onnx": onnx_status(default_models_dir()),
         }
+
+    if name == "nilabs_list_adapters":
+        local_url = cfg.resolved_local_url()
+        if not is_loopback_url(local_url):
+            return True, {
+                "status": "refused",
+                "code": "non_loopback_local_url",
+                "error": f"nilabs_list_adapters requires a loopback local_url; got {local_url!r}",
+            }
+        client = NilabsClient(local_url, execution="local", token=cfg.resolved_local_token(), timeout_s=10.0)
+        try:
+            return False, client.list_adapters()
+        except (NilabsError, OSError, ValueError) as exc:
+            return True, {"error": str(exc)}
+
+    if name == "nilabs_local_adapt":
+        local_url = cfg.resolved_local_url()
+        if not is_loopback_url(local_url):
+            return True, {
+                "status": "refused",
+                "code": "non_loopback_local_url",
+                "error": f"nilabs_local_adapt requires a loopback local_url; got {local_url!r}",
+            }
+        raw_receipt = str(arguments.get("receipt_path") or "").strip()
+        if not raw_receipt:
+            return True, {"error": "receipt_path is required"}
+        try:
+            receipt = json.loads(Path(raw_receipt).expanduser().read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return True, {"error": f"cannot read receipt: {exc}"}
+        if not isinstance(receipt, dict):
+            return True, {"error": "receipt must be a JSON object"}
+        qa_flags = None
+        raw_flags = str(arguments.get("qa_flags_path") or "").strip()
+        if raw_flags:
+            try:
+                qa_flags = json.loads(Path(raw_flags).expanduser().read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                return True, {"error": f"cannot read qa_flags: {exc}"}
+        activate = arguments.get("activate")
+        if activate is None:
+            activate = True
+        if not isinstance(activate, bool):
+            return True, {"error": "activate must be a boolean"}
+        client = NilabsClient(local_url, execution="local", token=cfg.resolved_local_token(), timeout_s=600.0)
+        try:
+            result = client.local_adapt(
+                receipt=receipt,
+                job_id=str(arguments.get("job_id") or "").strip() or None,
+                cloud_path=str(arguments.get("cloud_path") or "").strip() or None,
+                qa_flags=qa_flags,
+                adapter_name=str(arguments.get("adapter_name") or "").strip() or None,
+                activate=activate,
+                job_type=str(arguments.get("engine") or "").strip() or None,
+            )
+            return False, result
+        except (NilabsError, OSError, ValueError) as exc:
+            return True, {"error": str(exc)}
+
+    if name == "nilabs_onnx_status":
+        raw_dir = str(arguments.get("bundle_dir") or "").strip()
+        try:
+            if raw_dir:
+                report = inspect_onnx_bundle(Path(raw_dir).expanduser())
+                report["runtime"] = verify_onnx_bundle(Path(raw_dir).expanduser())
+                return False, report
+            return False, onnx_status(default_models_dir())
+        except (NilabsError, OSError, ValueError) as exc:
+            return True, {"error": str(exc)}
+
+    if name == "nilabs_onnx_infer":
+        raw_input = str(arguments.get("input_path") or "").strip()
+        if not raw_input:
+            return True, {"error": "input_path is required"}
+        raw_dir = str(arguments.get("bundle_dir") or "").strip()
+        bundle = Path(raw_dir).expanduser() if raw_dir else default_models_dir() / "onnx"
+        branch = str(arguments.get("branch") or "both")
+        try:
+            return False, infer_onnx_bundle(bundle, Path(raw_input).expanduser(), branch=branch)
+        except (NilabsError, OSError, ValueError) as exc:
+            return True, {"error": str(exc)}
 
     if name == "nilabs_read_receipt":
         raw_path = str(arguments.get("path") or "").strip()

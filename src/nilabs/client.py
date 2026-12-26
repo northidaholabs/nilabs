@@ -28,12 +28,17 @@ RECEIPT_SCHEMA = "nilabs-receipt/v1"
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 KEY_ID_RE = re.compile(r"^[a-f0-9]{12}$")
 
-VALID_ENGINES = ("corridor", "thermal_pv", "gpr", "sonar")
-LOCAL_BUNDLE_ENGINES = ("all", "corridor")
+VALID_ENGINES = ("corridor", "canopy", "thermal_pv", "gpr", "sonar")
+LOCAL_BUNDLE_ENGINES = ("all", "corridor", "canopy")
 ENGINE_ALIASES = {
     "corridor": "corridor",
     "laz": "corridor",
     "lidar": "corridor",
+    "canopy": "canopy",
+    "forestry": "canopy",
+    "canopylift": "canopy",
+    "canopylift-3d": "canopy",
+    "canopylift3d": "canopy",
     "thermal_pv": "thermal_pv",
     "thermal-pv": "thermal_pv",
     "thermal": "thermal_pv",
@@ -41,19 +46,43 @@ ENGINE_ALIASES = {
     "sonar": "sonar",
     "bathy": "sonar",
 }
+ENGINE_CHOICES = tuple(ENGINE_ALIASES)
 ENGINE_CAVEATS = {
-    "corridor": "CAD drafting aid only — not a sealed survey. Review flagged low-confidence features before engineering use.",
-    "thermal_pv": "Thermal anomaly triage aid only — not an IEC TS 62446-3 certified audit. Verify hotspots before O&M dispatch.",
-    "gpr": "ASCE 38 Quality Level B drafting aid only — does not replace QL-A potholing. Uncalibrated targets route to GPR_CONFIDENCE_LOW.",
-    "sonar": "Bathymetric cleaning and drafting aid only — not a certified hydrographic survey. Review BATHY_CONFIDENCE_LOW before dredging or navigation.",
+    "corridor": "CAD drafting aid only. Not a sealed survey. Review flagged low-confidence features before engineering use.",
+    "canopy": "Forestry canopy and snag extraction aid only. Not a timber cruise or certified arborist assessment. Review flagged crowns and dead snags before field action.",
+    "thermal_pv": "Thermal anomaly triage aid only. Not an IEC TS 62446-3 certified audit. Verify hotspots before O&M dispatch.",
+    "gpr": "ASCE 38 Quality Level B drafting aid only. Does not replace QL-A potholing. Uncalibrated targets route to GPR_CONFIDENCE_LOW.",
+    "sonar": "Bathymetric cleaning and drafting aid only. Not a certified hydrographic survey. Review BATHY_CONFIDENCE_LOW before dredging or navigation.",
 }
+ADAPTER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+CORRIDOR_ADAPTER_SCHEMA = "nilabs-corridor-adapter/v1"
+CANOPY_ADAPTER_SCHEMA = "nilabs-canopy-adapter/v1"
+CURRENT_CORRIDOR_MODEL = "prod-v6.2-multiclass"
 
 
 def normalize_engine(raw: str) -> str:
     key = raw.strip().lower()
     if key not in ENGINE_ALIASES:
-        raise ValueError(f"unsupported engine {raw!r}; choose one of {', '.join(VALID_ENGINES)} (or alias 'bathy')")
+        raise ValueError(
+            f"unsupported engine {raw!r}; choose one of {', '.join(VALID_ENGINES)} "
+            "(or alias 'bathy', 'forestry', or 'canopylift-3d')"
+        )
     return ENGINE_ALIASES[key]
+
+
+def normalize_adapter_name(raw: str) -> str:
+    cleaned = raw.strip()
+    if cleaned in ("", "none"):
+        return cleaned
+    if cleaned.endswith(".canopy.adapt.json"):
+        stem = cleaned[: -len(".canopy.adapt.json")]
+    elif cleaned.endswith(".adapt.pt"):
+        stem = cleaned[: -len(".adapt.pt")]
+    else:
+        stem = cleaned
+    if not ADAPTER_NAME_RE.fullmatch(stem):
+        raise ValueError(f"invalid adapter identifier: {raw!r}")
+    return cleaned
 
 
 class NilabsError(RuntimeError):
@@ -206,6 +235,11 @@ def extract_deliverable(
         "qa_html": None,
         "summary": None,
         "receipt": None,
+        "gpkg": None,
+        "las": None,
+        "trees_json": None,
+        "provenance": None,
+        "qa_flags": None,
     }
     receipt: dict[str, Any] | None = None
     total_written = 0
@@ -242,7 +276,17 @@ def extract_deliverable(
                 found["geojson"] = str(target)
             elif low.endswith(".csv") and found["csv"] is None:
                 found["csv"] = str(target)
-            elif low.endswith("-qa.json") and found["qa_json"] is None:
+            elif low.endswith(".gpkg") and found["gpkg"] is None:
+                found["gpkg"] = str(target)
+            elif (low.endswith(".las") or low.endswith(".laz")) and found["las"] is None:
+                found["las"] = str(target)
+            elif low in ("trees.json",) and found["trees_json"] is None:
+                found["trees_json"] = str(target)
+            elif low == "provenance.json" and found["provenance"] is None:
+                found["provenance"] = str(target)
+            elif low == "qa_flags.json" and found["qa_flags"] is None:
+                found["qa_flags"] = str(target)
+            elif (low.endswith("-qa.json") or low == "qa.json") and found["qa_json"] is None:
                 found["qa_json"] = str(target)
             elif (low.endswith("-qa.html") or low == "qa.html") and found["qa_html"] is None:
                 found["qa_html"] = str(target)
@@ -335,12 +379,63 @@ class NilabsClient:
         Uses the saved Bearer token (nilc_ API key or session token). A 403 body
         is raised as NilabsAPIError with the server payload intact.
         """
-        key = engine.strip().lower()
+        raw_key = engine.strip().lower()
+        if raw_key == "all":
+            key = "all"
+        else:
+            try:
+                key = normalize_engine(raw_key)
+            except ValueError:
+                key = raw_key
         if key not in LOCAL_BUNDLE_ENGINES:
             allowed = ", ".join(LOCAL_BUNDLE_ENGINES)
             raise NilabsError(f"unsupported local bundle engine {engine!r}; choose one of {allowed}")
         query = urllib.parse.urlencode({"engine": key})
         return self._json_request("GET", f"/local-bundle?{query}", auth=True)
+
+    def list_adapters(self) -> dict[str, Any]:
+        """GET /adapters for portable corridor and canopy local-adapt deltas."""
+        return self._json_request("GET", "/adapters", auth=True)
+
+    def local_adapt(
+        self,
+        *,
+        receipt: dict[str, Any],
+        job_id: str | None = None,
+        cloud_path: str | None = None,
+        qa_flags: list[dict[str, Any]] | dict[str, Any] | None = None,
+        adapter_name: str | None = None,
+        activate: bool = True,
+        job_type: str | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """POST /adapt for zero-cloud 1-click local adaptation. Local execution only."""
+        if self.execution != "local":
+            raise NilabsError("local-adapt is local-only and never contacts the cloud")
+        if not is_loopback_url(self.base_url):
+            raise NilabsError(f"local-adapt requires a loopback local URL; got {self.base_url!r}")
+        if not isinstance(receipt, dict):
+            raise NilabsError("receipt must be a JSON object")
+        if not job_id and not cloud_path:
+            raise NilabsError("either job_id or cloud_path is required")
+        if job_id and not JOB_ID_RE.match(job_id):
+            raise NilabsError(f"invalid job_id: {job_id!r}")
+        body: dict[str, Any] = {"receipt": receipt, "activate": bool(activate)}
+        if job_id:
+            body["job_id"] = job_id
+        if cloud_path:
+            body["cloud_path"] = cloud_path
+        if qa_flags is not None:
+            body["qa_flags"] = qa_flags
+        if adapter_name:
+            body["adapter_name"] = normalize_adapter_name(adapter_name)
+        if job_type:
+            body["job_type"] = normalize_engine(job_type)
+        if extra:
+            for key, value in extra.items():
+                if value is not None:
+                    body[key] = value
+        return self._json_request("POST", "/adapt", body, auth=True)
 
     def _download_request_headers(self, download_url: str) -> dict[str, str]:
         headers = {"User-Agent": USER_AGENT, "Accept-Encoding": "identity"}
