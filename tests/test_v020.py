@@ -23,7 +23,7 @@ from nilabs.watch import ENGINE_EXTENSIONS
 
 
 def test_version_is_020() -> None:
-    assert __version__ == "0.2.0"
+    assert __version__ == "0.2.1"
 
 
 def test_canopy_aliases_and_watch_extensions() -> None:
@@ -394,7 +394,7 @@ def test_doctor_reports_020_engines(tmp_path: Path, capsys: pytest.CaptureFixtur
     rc = cli_main(["--config", str(tmp_path / "config.json"), "doctor", "--no-network"])
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["nilabs_version"] == "0.2.0"
+    assert payload["nilabs_version"] == "0.2.1"
     assert "canopy" in payload["engines"]
     assert payload["current_corridor_model"] == "prod-v6.2-multiclass"
     assert payload["onnx"]["zero_docker"] is True
