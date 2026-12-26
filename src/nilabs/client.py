@@ -29,7 +29,7 @@ JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 KEY_ID_RE = re.compile(r"^[a-f0-9]{12}$")
 
 VALID_ENGINES = ("corridor", "canopy", "thermal_pv", "gpr", "sonar")
-LOCAL_BUNDLE_ENGINES = ("all", "corridor", "canopy")
+LOCAL_BUNDLE_ENGINES = ("all", "corridor", "canopy", "nilm", "corridor_nilm")
 ENGINE_ALIASES = {
     "corridor": "corridor",
     "laz": "corridor",

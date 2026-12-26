@@ -535,3 +535,156 @@ def test_doctor_and_status_report_entitlement_and_weight_state(
         assert status_out["cloud"]["local_entitled"] is True
         assert status_out["cloud"]["account"]["local_entitled"] is True
         assert "verified" in status_out["local_weights"]
+
+
+def _make_nilm_zip(entries: dict[str, bytes]) -> bytes:
+    import io
+    import zipfile
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        for name, data in entries.items():
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+def test_install_local_nilm_unpacks_encrypted_weights_and_license(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    zip_bytes = _make_nilm_zip(
+        {
+            "corridor-ground.nilm": b"NILM1-ground-ciphertext",
+            "corridor-vert.nilm": b"NILM1-vert-ciphertext",
+            "model-manifest.json": json.dumps({"format": "nilm-v1", "version": "v6.3"}).encode("utf-8"),
+            "nilabs.lic": json.dumps({"payload": {"license_id": "NIL-2026-AABBCCDD"}}).encode("utf-8"),
+        }
+    )
+    zip_sha = hashlib.sha256(zip_bytes).hexdigest()
+    state = _State()
+    with _server(state) as base:
+        state.files["/weights/buyer.zip"] = zip_bytes
+        nilm_art = {
+            "engine": "corridor_nilm",
+            "kind": "nilm_bundle",
+            "version": "v6.3",
+            "license_id": "NIL-2026-AABBCCDD",
+            "updates_until": "2027-12-26",
+            "filename": "nilabs-corridor-v6.3-NIL-2026-AABBCCDD.zip",
+            "url": f"{base}/weights/buyer.zip",
+            "sha256": zip_sha,
+            "size_bytes": len(zip_bytes),
+        }
+        state.bundle_body = {
+            "local_entitled": True,
+            "local_expires_at": EXPIRES,
+            "expires_in_seconds": 3600,
+            "nilm_fulfillment_status": "ready",
+            "nilm_bundle": nilm_art,
+            "artifacts": [nilm_art],
+        }
+        cfg = _write_config(tmp_path, base)
+        dest = tmp_path / "models"
+        pcc_models = tmp_path / "pcc_models"
+        lic_dest = tmp_path / "cfg" / "nilabs.lic"
+
+        rc = main(
+            [
+                "--config",
+                str(cfg),
+                "install-local",
+                "--dest",
+                str(dest),
+                "--engine",
+                "nilm",
+                "--pcc-models-dir",
+                str(pcc_models),
+                "--license-dest",
+                str(lic_dest),
+            ]
+        )
+        captured = capsys.readouterr()
+        assert rc == 0, captured.err
+        report = json.loads(captured.out)
+        assert report["ok"] is True
+        assert report["nilm_installed"] is True
+        assert report["license_id"] == "NIL-2026-AABBCCDD"
+        assert (pcc_models / "corridor-v6.3" / "corridor-ground.nilm").read_bytes() == b"NILM1-ground-ciphertext"
+        assert (pcc_models / "corridor-v6.3" / "corridor-vert.nilm").read_bytes() == b"NILM1-vert-ciphertext"
+        assert (pcc_models / "corridor-v6.3" / "nilabs.lic").is_file()
+        assert lic_dest.is_file()
+        assert (lic_dest.stat().st_mode & 0o777) == 0o600
+        assert state.bundle_paths == ["/api/corridor/local-bundle?engine=nilm"]
+
+
+def test_install_local_nilm_rejects_plaintext_onnx_in_zip(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bad_zip = _make_nilm_zip(
+        {
+            "corridor-ground.onnx": b"plaintext-leak",
+            "model-manifest.json": b"{}",
+            "nilabs.lic": b"{}",
+        }
+    )
+    state = _State()
+    with _server(state) as base:
+        state.files["/weights/bad.zip"] = bad_zip
+        art = {
+            "engine": "corridor_nilm",
+            "kind": "nilm_bundle",
+            "version": "v6.3",
+            "filename": "bad.zip",
+            "url": f"{base}/weights/bad.zip",
+            "sha256": hashlib.sha256(bad_zip).hexdigest(),
+            "size_bytes": len(bad_zip),
+        }
+        state.bundle_body = {
+            "local_entitled": True,
+            "local_expires_at": EXPIRES,
+            "nilm_fulfillment_status": "ready",
+            "artifacts": [art],
+        }
+        cfg = _write_config(tmp_path, base)
+        pcc_models = tmp_path / "pcc_models"
+        lic_dest = tmp_path / "cfg" / "nilabs.lic"
+        rc = main(
+            [
+                "--config",
+                str(cfg),
+                "install-local",
+                "--dest",
+                str(tmp_path / "models"),
+                "--engine",
+                "nilm",
+                "--pcc-models-dir",
+                str(pcc_models),
+                "--license-dest",
+                str(lic_dest),
+            ]
+        )
+        captured = capsys.readouterr()
+        assert rc != 0
+        assert "plaintext weight" in captured.err.lower()
+        assert not pcc_models.exists()
+        assert not lic_dest.exists()
+
+
+def test_install_local_nilm_handles_202_pending_gracefully(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    state = _State()
+    with _server(state) as base:
+        state.bundle_status = 202
+        state.bundle_body = {
+            "error": "nilm_bundle_pending",
+            "local_entitled": True,
+            "local_expires_at": EXPIRES,
+            "nilm_fulfillment_status": "pending",
+        }
+        cfg = _write_config(tmp_path, base)
+        rc = main(["--config", str(cfg), "install-local", "--dest", str(tmp_path / "models"), "--engine", "nilm"])
+        captured = capsys.readouterr()
+        assert rc == 2
+        out = json.loads(captured.out)
+        assert out["pending"] is True
+        assert out["nilm_fulfillment_status"] == "pending"

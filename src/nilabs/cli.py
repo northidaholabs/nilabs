@@ -229,16 +229,25 @@ def _cmd_install_local(args: argparse.Namespace, cfg_path: Path) -> int:
         )
         return 2
     dest = Path(args.dest).expanduser() if args.dest is not None else default_models_dir()
+    pcc_models_dir = Path(args.pcc_models_dir).expanduser() if getattr(args, "pcc_models_dir", None) else None
+    license_dest = Path(args.license_dest).expanduser() if getattr(args, "license_dest", None) else None
     client = NilabsClient(cfg.resolved_cloud_url(), execution="cloud", token=token, timeout_s=300.0)
     try:
-        result = install_local_weights(client, dest, engine=args.engine, dry_run=args.dry_run)
+        result = install_local_weights(
+            client,
+            dest,
+            engine=args.engine,
+            dry_run=args.dry_run,
+            pcc_models_dir=pcc_models_dir,
+            license_dest=license_dest,
+        )
     except NilabsAPIError as exc:
         if exc.status == 403 or exc.body.get("error") == "local_not_entitled":
             _print_local_not_entitled(exc)
             return 1
         raise
     _print_json(result)
-    return 0
+    return 0 if result.get("ok", True) else 2
 
 
 def _run_options(args: argparse.Namespace, engine: str) -> dict[str, Any]:
@@ -471,6 +480,16 @@ def build_parser() -> argparse.ArgumentParser:
         choices=(*LOCAL_BUNDLE_ENGINES, "forestry"),
         default="all",
         help="Bundle to fetch (default: all)",
+    )
+    p_local.add_argument(
+        "--pcc-models-dir",
+        default=None,
+        help="Destination directory for unpacked PointCloudCraft .nilm models (default: ~/.local/share/pointcloudcraft/models)",
+    )
+    p_local.add_argument(
+        "--license-dest",
+        default=None,
+        help="Destination path for signed nilabs.lic (default: ~/.config/nilabs/nilabs.lic)",
     )
     p_local.add_argument(
         "--dry-run",

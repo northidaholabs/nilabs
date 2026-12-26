@@ -23,6 +23,7 @@ import secrets
 import shlex
 import shutil
 import stat
+import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -69,6 +70,18 @@ class PlannedArtifact:
 
 def default_models_dir() -> Path:
     return Path.home() / ".nilabs" / "models"
+
+
+def default_pcc_models_dir() -> Path:
+    return Path.home() / ".local" / "share" / "pointcloudcraft" / "models"
+
+
+def default_license_dest() -> Path:
+    return Path.home() / ".config" / "nilabs" / "nilabs.lic"
+
+
+_ALLOWED_NILM_ZIP_NAMES = frozenset({"nilabs.lic", "model-manifest.json"})
+_FORBIDDEN_PLAINTEXT_EXTS = frozenset({".onnx", ".pt", ".pth"})
 
 
 def validate_install_component(label: str, value: Any) -> str:
@@ -170,7 +183,10 @@ def plan_local_install(bundle: dict[str, Any], dest: Path, *, engine: str) -> li
         if not isinstance(item, dict):
             raise NilabsError("local bundle artifact was not an object")
         art_engine = _require_token("engine", item.get("engine"))
-        if key != "all" and art_engine != key:
+        if key in ("nilm", "corridor_nilm"):
+            if art_engine not in ("nilm", "corridor_nilm"):
+                raise NilabsError(f"bundle returned unexpected engine {art_engine!r}")
+        elif key != "all" and art_engine != key:
             raise NilabsError(f"bundle returned unexpected engine {art_engine!r}")
         kind = _require_token("kind", item.get("kind"))
         version = item.get("version")
@@ -464,23 +480,117 @@ def _model_pointer_rel(artifacts: list[PlannedArtifact]) -> str | None:
     return f"{model.version}/{model.filename}"
 
 
+def _unpack_verified_nilm_zip(
+    zip_path: Path,
+    *,
+    version: str,
+    pcc_models_dir: Path,
+    license_dest: Path,
+) -> dict[str, Any]:
+    """Safely unpack a verified `.nilm` buyer bundle ZIP into PointCloudCraft's model dir + `nilabs.lic`."""
+    safe_ver = validate_install_component("version", version)
+    model_dir_name = f"corridor-{safe_ver}" if not safe_ver.startswith("corridor-") else safe_ver
+    pcc_root = pcc_models_dir.expanduser().resolve()
+    target_model_dir = (pcc_root / model_dir_name).resolve()
+    try:
+        rel = target_model_dir.relative_to(pcc_root)
+    except ValueError as exc:
+        raise NilabsError(f"nilm model dir escapes pcc_models_dir: {model_dir_name}") from exc
+    if rel.parts != (model_dir_name,):
+        raise NilabsError(f"nilm model dir escapes pcc_models_dir: {model_dir_name}")
+
+    # Pass 1: strictly validate every member before writing a single byte.
+    members: list[tuple[zipfile.ZipInfo, str]] = []
+    total_uncompressed = 0
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        infos = zf.infolist()
+        if not infos:
+            raise NilabsError("nilm bundle ZIP is empty")
+        for info in infos:
+            if info.is_dir():
+                raise NilabsError(f"unexpected directory entry in nilm bundle ZIP: {info.filename!r}")
+            # Reject symlinks (Unix mode 0120000 in upper 16 bits of external_attr)
+            unix_mode = (info.external_attr >> 16) & 0o170000
+            if unix_mode == stat.S_IFLNK:
+                raise NilabsError(f"refusing symlink in nilm bundle ZIP: {info.filename!r}")
+            name = validate_install_component("zip member", info.filename)
+            suffix = Path(name).suffix.lower()
+            if suffix in _FORBIDDEN_PLAINTEXT_EXTS:
+                raise NilabsError(f"refusing plaintext weight file in nilm bundle ZIP: {name}")
+            if suffix != ".nilm" and name not in _ALLOWED_NILM_ZIP_NAMES:
+                raise NilabsError(f"unexpected file in nilm bundle ZIP: {name}")
+            total_uncompressed += info.file_size
+            if total_uncompressed > MAX_ARTIFACT_BYTES:
+                raise NilabsError("nilm bundle ZIP exceeds maximum uncompressed size")
+            members.append((info, name))
+
+        names_set = {name for _, name in members}
+        if "nilabs.lic" not in names_set or "model-manifest.json" not in names_set:
+            raise NilabsError("nilm bundle ZIP missing required nilabs.lic or model-manifest.json")
+        if not any(n.endswith(".nilm") for n in names_set):
+            raise NilabsError("nilm bundle ZIP missing .nilm encrypted weights")
+
+        # Pass 2: atomic write into target_model_dir + 0600 copy of nilabs.lic into license_dest.
+        target_model_dir.mkdir(parents=True, exist_ok=True)
+        model_fd = _open_dir(target_model_dir)
+        lic_bytes: bytes | None = None
+        unpacked: list[str] = []
+        try:
+            for info, name in members:
+                data = zf.read(info)
+                _atomic_write_at(model_fd, name, data, target_model_dir / name)
+                unpacked.append(name)
+                if name == "nilabs.lic":
+                    lic_bytes = data
+        finally:
+            os.close(model_fd)
+
+    lic_target = license_dest.expanduser().resolve()
+    lic_target.parent.mkdir(parents=True, exist_ok=True)
+    lic_parent_fd = _open_dir(lic_target.parent)
+    try:
+        assert lic_bytes is not None
+        _atomic_write_at(lic_parent_fd, lic_target.name, lic_bytes, lic_target)
+        os.chmod(lic_target, 0o600)
+    finally:
+        os.close(lic_parent_fd)
+
+    return {
+        "pcc_model_dir": str(target_model_dir),
+        "license_path": str(lic_target),
+        "unpacked_files": sorted(unpacked),
+    }
+
+
 def install_local_weights(
     client: NilabsClient,
     dest: Path,
     *,
     engine: str = "all",
     dry_run: bool = False,
+    pcc_models_dir: Path | None = None,
+    license_dest: Path | None = None,
 ) -> dict[str, Any]:
     """Download, verify, and publish a local-bundle. `--dry-run` writes nothing."""
     raw_engine = engine.strip().lower()
-    if raw_engine == "all":
-        bundle_engine = "all"
+    if raw_engine in ("all", "nilm", "corridor_nilm"):
+        bundle_engine = raw_engine
     else:
         try:
             bundle_engine = normalize_engine(raw_engine)
         except ValueError as exc:
             raise NilabsError(str(exc)) from exc
     bundle = client.local_bundle(bundle_engine)
+    if bundle.get("nilm_fulfillment_status") == "pending" and not bundle.get("artifacts"):
+        return {
+            "ok": False,
+            "pending": True,
+            "engine": bundle_engine,
+            "local_entitled": bool(bundle.get("local_entitled", True)),
+            "local_expires_at": bundle.get("local_expires_at"),
+            "nilm_fulfillment_status": "pending",
+            "message": "Your watermarked .nilm bundle is being minted. Re-run `nilabs install-local --engine nilm` in a moment.",
+        }
     planned = plan_local_install(bundle, dest, engine=bundle_engine)
     root = destination_root(dest)
     report: dict[str, Any] = {
@@ -537,6 +647,23 @@ def install_local_weights(
     report["latest_json"] = str(root / "latest.json")
     report["model_pointer"] = pointer
     report["model_path"] = str(root / MODEL_LINK_NAME) if pointer else None
+
+    nilm_arts = [art for art in planned if art.kind == "nilm_bundle"]
+    if nilm_arts:
+        nilm_art = nilm_arts[0]
+        unpacked = _unpack_verified_nilm_zip(
+            nilm_art.target,
+            version=nilm_art.version,
+            pcc_models_dir=pcc_models_dir or default_pcc_models_dir(),
+            license_dest=license_dest or default_license_dest(),
+        )
+        report["nilm_installed"] = True
+        report["pcc_model_dir"] = unpacked["pcc_model_dir"]
+        report["license_path"] = unpacked["license_path"]
+        report["unpacked_files"] = unpacked["unpacked_files"]
+        nilm_meta = bundle.get("nilm_bundle")
+        if isinstance(nilm_meta, dict) and isinstance(nilm_meta.get("license_id"), str):
+            report["license_id"] = nilm_meta["license_id"]
     return report
 
 
