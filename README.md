@@ -84,3 +84,5 @@ All NILabs outputs are CAD drafting, forestry inventory, and triage aids meant f
 
 ## License
 The Apache-2.0 license applies only to the `nilabs` CLI client. North Idaho Labs' trained model weights and local engine are proprietary and covered by a separate commercial license.
+
+<!-- mcp-name: io.github.northidaholabs/nilabs -->
