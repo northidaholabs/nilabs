@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.2
+
+- Upgrade `server.json` to the Official MCP Registry `2025-12-11` schema (`io.github.northidaholabs/nilabs`), add `registryBaseUrl` and `runtimeHint: "uvx"`, and include `<!-- mcp-name: io.github.northidaholabs/nilabs -->` in `README.md` for PyPI ownership verification.
+- Add `smithery.yaml` for Smithery indexing.
+- Automate Official MCP Registry publishing via GitHub Actions OIDC (`mcp-publisher login github-oidc`) after PyPI Trusted Publishing.
+
 ## 0.2.1
 
 - Add `nilabs install-local --engine nilm` for SHA-256 verified download and atomic unpack of buyer-watermarked `.nilm` weights + Ed25519-signed `nilabs.lic` directly into PointCloudCraft (`~/.local/share/pointcloudcraft/models/`) and `~/.config/nilabs/nilabs.lic` (`0600`).
