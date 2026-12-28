@@ -1,0 +1,19 @@
+# Smithery configuration for NILabs CLI / MCP (PyPI: nilabs)
+# https://smithery.ai/docs/config
+# Cloud execution (nilabs_run_cloud) is disabled by default; users must opt in via
+# `nilabs config set-cloud-mcp true`.
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      command:
+        type: string
+        default: nilabs
+        description: Path to nilabs executable (or uvx).
+  commandFunction: |-
+    (config) => ({
+      command: config.command || 'nilabs',
+      args: config.command === 'uvx' ? ['nilabs', 'mcp'] : ['mcp'],
+      env: {}
+    })

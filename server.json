@@ -1,14 +1,14 @@
 {
-  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
   "name": "com.northidaholabs/nilabs",
-  "title": "NILabs Spatial-to-CAD Engine",
-  "description": "Deterministic local air-gapped and optional cloud spatial processing for LiDAR corridors, forestry canopy, thermal solar PV, GPR subsurface utilities, and sonar bathymetry.",
-  "version": "0.2.1",
-  "websiteUrl": "https://northidaholabs.com",
+  "description": "Zero-dependency local-first CLI and stdio MCP server for LiDAR corridor, forestry canopy, thermal PV, GPR, and sonar to 3D DXF. Cloud execution disabled by default.",
+  "status": "active",
   "repository": {
     "url": "https://github.com/northidaholabs/nilabs",
     "source": "github"
   },
+  "version": "0.2.1",
+  "websiteUrl": "https://cad.northidaholabs.com/",
   "packages": [
     {
       "registryType": "pypi",
@@ -17,7 +17,13 @@
       "transport": {
         "type": "stdio"
       },
-      "arguments": ["mcp"]
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ],
+      "environmentVariables": []
     }
   ]
 }
