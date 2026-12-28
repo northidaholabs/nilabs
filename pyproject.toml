@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nilabs"
-version = "0.2.1"
+version = "0.2.2"
 description = "NILabs (North Idaho Labs) zero-dependency CLI and MCP server for local air-gapped and optional cloud spatial processing (LiDAR corridor, forestry canopy, Thermal PV, GPR, Sonar)."
 readme = "README.md"
 requires-python = ">=3.10"

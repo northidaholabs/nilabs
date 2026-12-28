@@ -60,3 +60,48 @@ jobs:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-mcp:
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      MCP_PUBLISHER_VERSION: v1.8.46
+      MCP_PUBLISHER_SHA256: 545bee2f878d50c13eab426768d32d19c758e16be71a66a16ff26f5cc04c7508
+    steps:
+      - uses: actions/checkout@v4
+      - name: Wait for PyPI release JSON
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          URL="https://pypi.org/pypi/nilabs/${VERSION}/json"
+          for i in $(seq 1 18); do
+            code="$(curl -s -o /dev/null -w '%{http_code}' "$URL" || true)"
+            if [ "$code" = "200" ]; then
+              echo "PyPI package live: $URL"
+              exit 0
+            fi
+            echo "Attempt ${i}/18: $URL -> HTTP $code; waiting 5s..."
+            sleep 5
+          done
+          echo "ERROR: $URL did not return HTTP 200 within 90s" >&2
+          exit 1
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          ARCHIVE="mcp-publisher_linux_amd64.tar.gz"
+          URL="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}/${ARCHIVE}"
+          curl -fsSL "$URL" -o "$ARCHIVE"
+          echo "${MCP_PUBLISHER_SHA256}  ${ARCHIVE}" | sha256sum -c -
+          tar -xzf "$ARCHIVE" mcp-publisher
+          chmod +x mcp-publisher
+          rm -f "$ARCHIVE"
+      - name: Validate server.json
+        run: ./mcp-publisher validate server.json
+      - name: Login to MCP Registry via GitHub OIDC
+        run: ./mcp-publisher login github-oidc
+      - name: Publish to MCP Registry
+        run: ./mcp-publisher publish server.json
