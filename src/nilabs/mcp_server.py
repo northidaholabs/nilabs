@@ -186,6 +186,15 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "nilabs_update_status",
+        "description": (
+            "Read the saved update status written by nilabs update --check: installed and available "
+            "model version, update entitlement expiry, and any renewal reminder. Reads a local file only "
+            "and makes no network call."
+        ),
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
 ]
 
 
@@ -433,6 +442,15 @@ def dispatch_tool(
                 "error": str(exc),
                 "caveat": ENGINE_CAVEATS[engine],
             }
+
+    if name == "nilabs_update_status":
+        from nilabs.update import update_status_report
+
+        try:
+            status_path = Path(config_path).expanduser().parent / "update-status.json" if config_path else None
+            return False, update_status_report(status_path)
+        except OSError as exc:
+            return True, {"error": str(exc)}
 
     return True, {"error": f"unknown tool: {name}"}
 

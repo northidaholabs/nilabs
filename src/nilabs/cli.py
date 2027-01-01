@@ -36,6 +36,17 @@ from nilabs.onnx_support import (
     onnx_status,
     verify_onnx_bundle,
 )
+from nilabs.update import (
+    apply_update,
+    check_for_updates,
+    infer_engine,
+    install_schedule,
+    offer_schedule_at_install,
+    read_update_status,
+    remove_schedule,
+    renewal_reminder,
+    rollback_update,
+)
 from nilabs.watch import watch_folder
 
 
@@ -247,6 +258,20 @@ def _cmd_install_local(args: argparse.Namespace, cfg_path: Path) -> int:
             return 1
         raise
     _print_json(result)
+    if result.get("ok", True) and not args.dry_run:
+        interactive = sys.stdin is not None and sys.stdin.isatty()
+        offer = offer_schedule_at_install(
+            schedule_updates=bool(getattr(args, "schedule_updates", False)),
+            assume_yes=bool(getattr(args, "yes", False)),
+            interactive=interactive,
+        )
+        if offer.get("enabled"):
+            for path in offer["result"]["created"]:
+                print(f"created: {path}", file=sys.stderr)
+            print("Daily update check is on.", file=sys.stderr)
+        elif interactive and not getattr(args, "yes", False):
+            print("Daily update check stays off. Run `nilabs update --install-schedule` to turn it on.", file=sys.stderr)
+    _print_renewal_reminder(cfg_path)
     return 0 if result.get("ok", True) else 2
 
 
@@ -393,6 +418,106 @@ def _cmd_onnx(args: argparse.Namespace) -> int:
     return 2
 
 
+def _print_renewal_reminder(cfg_path: Path | None = None) -> None:
+    """Print one renewal line from the saved status file. Local read only."""
+    try:
+        path = cfg_path.expanduser().parent / "update-status.json" if cfg_path is not None else None
+        line = renewal_reminder(read_update_status(path))
+    except OSError:
+        line = None
+    if line:
+        print(line, file=sys.stderr)
+
+
+def _cmd_update(args: argparse.Namespace, cfg_path: Path) -> int:
+    dest = Path(args.dest).expanduser() if args.dest else default_models_dir()
+    status_path = cfg_path.expanduser().parent / "update-status.json"
+    if args.install_schedule and args.remove_schedule:
+        print("error: choose --install-schedule or --remove-schedule", file=sys.stderr)
+        return 2
+    if args.install_schedule:
+        result = install_schedule()
+        _print_json(result)
+        for path in result["created"]:
+            print(f"created: {path}", file=sys.stderr)
+        return 0
+    if args.remove_schedule:
+        _print_json(remove_schedule())
+        return 0
+    if args.rollback:
+        _print_json(rollback_update(dest, status_path=status_path))
+        return 0
+
+    cfg = load_config(cfg_path)
+    token = cfg.resolved_cloud_token()
+    if not token:
+        print(
+            "error: update requires a saved nilc_ API key or session token. "
+            "Run `nilabs auth --email you@company.com --create-key`.",
+            file=sys.stderr,
+        )
+        return 2
+    engine = infer_engine(dest, args.engine)
+    client = NilabsClient(cfg.resolved_cloud_url(), execution="cloud", token=token, timeout_s=300.0)
+    pcc_models_dir = Path(args.pcc_models_dir).expanduser() if args.pcc_models_dir else None
+    license_dest = Path(args.license_dest).expanduser() if args.license_dest else None
+    if args.check:
+        status = check_for_updates(client, dest, engine=engine, status_path=status_path)
+        if args.json:
+            _print_json(status)
+        else:
+            cur = status.get("current_version") or "none"
+            avail = status.get("available_version") or "unknown"
+            if status.get("local_entitled") is False:
+                print("Model updates are not entitled for this license.")
+            elif status.get("pending"):
+                print("The .nilm bundle is still being prepared.")
+            elif status.get("update_available"):
+                print(f"New model available: {avail} (installed {cur}). Run `nilabs update`.")
+            else:
+                print(f"Model is up to date ({cur}).")
+            container = status.get("container") or {}
+            if container.get("in_use"):
+                if container.get("update_available"):
+                    print("New engine container available.")
+                elif container.get("available_digest"):
+                    print("Engine container is up to date.")
+            if status.get("local_expires_at"):
+                print(f"Updates included until {status['local_expires_at']}.")
+        _print_renewal_reminder(cfg_path)
+        return 0
+    result = apply_update(
+        client,
+        dest,
+        engine=engine,
+        status_path=status_path,
+        pcc_models_dir=pcc_models_dir,
+        license_dest=license_dest,
+    )
+    if args.json:
+        _print_json(result)
+    else:
+        status = result["status"]
+        if status.get("local_entitled") is False:
+            print("Model updates are not entitled for this license.")
+            if status.get("local_expires_at"):
+                print(f"local_expires_at: {status['local_expires_at']}")
+            if status.get("payment_link"):
+                print(f"payment_link: {status['payment_link']}")
+        elif result.get("weights_updated"):
+            print(f"Model updated to {status.get('current_version')}. The previous version stays on disk.")
+        else:
+            print(f"Model is up to date ({status.get('current_version') or 'none'}).")
+        container = result.get("container")
+        if isinstance(container, dict):
+            if container.get("pulled"):
+                print("Engine container updated.")
+            elif container.get("error"):
+                print(f"Engine container not updated: {container['error']}")
+    _print_renewal_reminder(cfg_path)
+    return 0 if result.get("ok") else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="nilabs",
@@ -496,6 +621,33 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Show planned artifacts and target paths without writing files",
     )
+
+    p_local.add_argument(
+        "--yes",
+        action="store_true",
+        help="Non-interactive install. Never turns on the daily update check",
+    )
+    p_local.add_argument(
+        "--schedule-updates",
+        action="store_true",
+        help="Turn on the daily update check after install, without the prompt",
+    )
+
+    p_update = sub.add_parser(
+        "update",
+        help="Check for or install newer local model weights and the engine container",
+    )
+    p_update.add_argument("--engine", choices=(*LOCAL_BUNDLE_ENGINES, "forestry"), default=None,
+                          help="Bundle to check (default: the engine of the installed bundle)")
+    p_update.add_argument("--dest", default=None, help="Directory for local weights (default: ~/.nilabs/models)")
+    p_update.add_argument("--check", action="store_true", help="Report available updates without installing")
+    p_update.add_argument("--json", action="store_true", help="Print JSON")
+    p_update.add_argument("--rollback", action="store_true", help="Point back to the version before the last update")
+    p_update.add_argument("--install-schedule", action="store_true",
+                          help="Turn on a daily `nilabs update --check` (opt-in)")
+    p_update.add_argument("--remove-schedule", action="store_true", help="Turn off the daily update check")
+    p_update.add_argument("--pcc-models-dir", default=None, help="PointCloudCraft models directory")
+    p_update.add_argument("--license-dest", default=None, help="Path for nilabs.lic")
 
     p_doc = sub.add_parser("doctor", help="Verify local runtime, engine reachability, cloud auth, and agent skills")
     p_doc.add_argument("--no-network", action="store_true", help="Skip HTTP health/auth probes")
@@ -621,6 +773,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     cfg_path = args.config or default_config_path()
+    if args.cmd not in ("update", "install-local", "mcp"):
+        _print_renewal_reminder(cfg_path)
     try:
         if args.cmd == "status":
             return _cmd_status(args, cfg_path)
@@ -630,6 +784,8 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_config(args, cfg_path)
         if args.cmd == "install-local":
             return _cmd_install_local(args, cfg_path)
+        if args.cmd == "update":
+            return _cmd_update(args, cfg_path)
         if args.cmd == "run":
             return _cmd_run(args, cfg_path)
         if args.cmd == "mcp":

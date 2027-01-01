@@ -197,6 +197,7 @@ def test_mcp_cloud_gate_blocks_by_default_and_local_roundtrip_works(tmp_path: Pa
             "nilabs_list_adapters",
             "nilabs_onnx_status",
             "nilabs_onnx_infer",
+            "nilabs_update_status",
         }
 
         # 2. Prompt-injection protection: nilabs_run_cloud MUST be refused when allow_cloud_mcp=False
