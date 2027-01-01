@@ -469,7 +469,7 @@ def _cmd_update(args: argparse.Namespace, cfg_path: Path) -> int:
             cur = status.get("current_version") or "none"
             avail = status.get("available_version") or "unknown"
             if status.get("local_entitled") is False:
-                print("Model updates are not entitled for this license.")
+                print("This license doesn't include model updates.")
             elif status.get("pending"):
                 print("Update pending. The watermarked model bundle is still being prepared.")
             elif status.get("update_available"):
@@ -499,7 +499,7 @@ def _cmd_update(args: argparse.Namespace, cfg_path: Path) -> int:
     else:
         status = result["status"]
         if status.get("local_entitled") is False:
-            print("Model updates are not entitled for this license.")
+            print("This license doesn't include model updates.")
             if status.get("local_expires_at"):
                 print(f"local_expires_at: {status['local_expires_at']}")
             if status.get("payment_link"):

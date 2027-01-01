@@ -91,7 +91,7 @@ nilabs update --remove-schedule
 
 The daily job runs `nilabs update --check` once a day with up to one hour of jitter. It uses a systemd user timer on Linux, a launchd agent on macOS, and Task Scheduler on Windows. The schedule files are written under `~/.config/nilabs/schedule/`.
 
-When updates end within 30 days, the CLI prints one line with the date and the renewal link. The MCP tool `nilabs_update_status` returns the same saved status and reminder. It reads the local file only.
+When updates end within 30 days, the CLI prints one line with the date, plus a renewal link when the license server sends one. The MCP tool `nilabs_update_status` returns the same saved status and reminder. It reads the local file only.
 
 A failed or tampered download leaves the installed version in place. The previous version stays on disk for `nilabs update --rollback`.
 

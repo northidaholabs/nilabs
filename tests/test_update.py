@@ -126,6 +126,11 @@ def test_check_not_entitled_records_expiry_and_payment_link(tmp_path: Path, caps
         assert saved["payment_link"] == "https://northidaholabs.com/pay/local"
         assert saved["current_version"] == "1.0.0"
         assert (dest / "1.0.0" / "model.pt").read_bytes() == PAYLOAD
+        capsys.readouterr()
+        main(["--config", str(cfg), "update", "--check", "--dest", str(dest)])
+        assert "This license doesn't include model updates." in capsys.readouterr().out
+        main(["--config", str(cfg), "update", "--dest", str(dest)])
+        assert "This license doesn't include model updates." in capsys.readouterr().out
 
 
 def test_update_installs_new_weights_and_keeps_previous(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
