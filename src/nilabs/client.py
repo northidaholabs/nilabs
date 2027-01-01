@@ -304,6 +304,27 @@ def extract_deliverable(
     return found, receipt
 
 
+class _JsonResponse(dict):
+    """JSON object response that also keeps the HTTP status code."""
+
+    http_status: int = 200
+
+
+def _decode_json_response(raw: bytes, url: str, status: int) -> dict[str, Any]:
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        if status == 202 and not raw.strip():
+            parsed = {}
+        else:
+            raise NilabsError(f"non-JSON response from {url}") from exc
+    if not isinstance(parsed, dict):
+        raise NilabsError(f"unexpected JSON response from {url}")
+    result = _JsonResponse(parsed)
+    result.http_status = status
+    return result
+
+
 class NilabsClient:
     """Thin stdlib HTTP client for NILabs local (`corridor.server`) and hosted (`/api/corridor`) APIs."""
 
@@ -359,13 +380,7 @@ class NilabsClient:
             reason = getattr(exc, "reason", exc)
             raise NilabsError(f"cannot reach {self.execution} API at {self.base_url}: {reason}") from exc
 
-        try:
-            parsed = json.loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError) as exc:
-            raise NilabsError(f"non-JSON response from {url}") from exc
-        if not isinstance(parsed, dict):
-            raise NilabsError(f"unexpected JSON response from {url}")
-        return parsed
+        return _decode_json_response(raw, url, int(getattr(resp, "status", 200) or 200))
 
     def health(self) -> dict[str, Any]:
         return self._json_request("GET", "/health", auth=False)
@@ -373,7 +388,7 @@ class NilabsClient:
     def me(self) -> dict[str, Any]:
         return self._json_request("GET", "/me", auth=True)
 
-    def local_bundle(self, engine: str = "all") -> dict[str, Any]:
+    def local_bundle(self, engine: str = "all", *, check: bool = False) -> dict[str, Any]:
         """GET /local-bundle for entitled air-gapped weight URLs.
 
         Uses the saved Bearer token (nilc_ API key or session token). A 403 body
@@ -390,7 +405,10 @@ class NilabsClient:
         if key not in LOCAL_BUNDLE_ENGINES:
             allowed = ", ".join(LOCAL_BUNDLE_ENGINES)
             raise NilabsError(f"unsupported local bundle engine {engine!r}; choose one of {allowed}")
-        query = urllib.parse.urlencode({"engine": key})
+        params = {"engine": key}
+        if check:
+            params["check"] = "1"
+        query = urllib.parse.urlencode(params)
         return self._json_request("GET", f"/local-bundle?{query}", auth=True)
 
     def list_adapters(self) -> dict[str, Any]:

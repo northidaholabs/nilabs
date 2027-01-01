@@ -61,6 +61,40 @@ nilabs onnx verify --dir ~/.nilabs/models/onnx
 nilabs onnx infer --dir ~/.nilabs/models/onnx --input tile.npy
 ```
 
+## Updates
+
+The local workstation engine is sold for air-gapped use. nilabs makes no update network call unless you run a command or turn on the daily check.
+
+```bash
+# Report newer model weights or a newer engine container, and the update expiry
+nilabs update --check
+
+# Install newer weights through the verified install path, and pull the engine container when it is in use
+nilabs update
+
+# Point back to the version before the last update
+nilabs update --rollback
+```
+
+`nilabs update --check` writes `~/.config/nilabs/update-status.json` with the installed version, the available version, the expiry, and the check time. PointCloudCraft reads that file to show its model update banner.
+
+The check sends `check=1` and asks only for version metadata. If the watermarked model bundle is still being prepared, it reports "Update pending" and does not retry.
+
+PointCloudCraft loads the model version recorded as active by `nilabs install-local`, `nilabs update`, and `nilabs update --rollback`.
+
+The daily check is opt-in and off by default. After `nilabs install-local` finishes, it asks once whether to check daily. The default is No. Non-interactive runs and `--yes` never turn it on. Use `--schedule-updates` to turn it on without the prompt.
+
+```bash
+nilabs update --install-schedule
+nilabs update --remove-schedule
+```
+
+The daily job runs `nilabs update --check` once a day with up to one hour of jitter. It uses a systemd user timer on Linux, a launchd agent on macOS, and Task Scheduler on Windows. The schedule files are written under `~/.config/nilabs/schedule/`.
+
+When updates end within 30 days, the CLI prints one line with the date, plus a renewal link when the license server sends one. The MCP tool `nilabs_update_status` returns the same saved status and reminder. It reads the local file only.
+
+A failed or tampered download leaves the installed version in place. The previous version stays on disk for `nilabs update --rollback`.
+
 ## Using with Local AI Agents (Claude Code, Cursor, Antigravity, Ollama)
 
 One command installs `SKILL.md` and prints the exact MCP registration snippet:
