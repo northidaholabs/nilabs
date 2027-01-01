@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.3
 
 - Add `nilabs update` to install newer local model weights through the verified install path, and to pull the `northidaholabs/nil-corridor:latest` engine container when docker or podman has it. `nilabs update --check` reports newer weights, a newer container, and the update expiry without installing, and writes `~/.config/nilabs/update-status.json`.
 - Add `nilabs update --rollback` to point back to the version before the last update. A failed or tampered download leaves the installed version in place, and the previous version stays on disk.
