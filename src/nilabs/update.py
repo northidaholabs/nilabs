@@ -365,7 +365,7 @@ def check_for_updates(
         "pending": False,
     }
     try:
-        bundle = client.local_bundle(_bundle_engine(engine))
+        bundle = client.local_bundle(_bundle_engine(engine), check=True)
     except NilabsAPIError as exc:
         body = exc.body if isinstance(exc.body, dict) else {}
         if exc.status == 403 or body.get("error") == "local_not_entitled":
@@ -378,12 +378,19 @@ def check_for_updates(
             write_update_status(status, status_path)
             return status
         raise
-    if bundle.get("nilm_fulfillment_status") == "pending" and not bundle.get("artifacts"):
-        status["pending"] = True
-    status["local_entitled"] = bundle.get("local_entitled") is True
+    pending = getattr(bundle, "http_status", 200) == 202 or (
+        bundle.get("nilm_fulfillment_status") == "pending" and not bundle.get("artifacts")
+    )
+    status["pending"] = pending
+    if pending and "local_entitled" not in bundle:
+        status["local_entitled"] = True
+    else:
+        status["local_entitled"] = bundle.get("local_entitled") is True
     expires = bundle.get("local_expires_at")
     status["local_expires_at"] = expires if isinstance(expires, str) else None
-    available = bundle_version(bundle, engine)
+    link = bundle.get("payment_link")
+    status["payment_link"] = link.strip() if isinstance(link, str) and link.strip() else None
+    available = None if pending else bundle_version(bundle, engine)
     status["available_version"] = available
     status["update_available"] = is_newer(available, current)
     status["container"] = container_status(runner=runner, remote_digest=remote_digest, runtime=runtime)

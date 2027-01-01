@@ -471,7 +471,7 @@ def _cmd_update(args: argparse.Namespace, cfg_path: Path) -> int:
             if status.get("local_entitled") is False:
                 print("Model updates are not entitled for this license.")
             elif status.get("pending"):
-                print("The .nilm bundle is still being prepared.")
+                print("Update pending. The watermarked model bundle is still being prepared.")
             elif status.get("update_available"):
                 print(f"New model available: {avail} (installed {cur}). Run `nilabs update`.")
             else:
@@ -504,6 +504,8 @@ def _cmd_update(args: argparse.Namespace, cfg_path: Path) -> int:
                 print(f"local_expires_at: {status['local_expires_at']}")
             if status.get("payment_link"):
                 print(f"payment_link: {status['payment_link']}")
+        elif status.get("pending") or result.get("pending"):
+            print("Update pending. The watermarked model bundle is still being prepared.")
         elif result.get("weights_updated"):
             print(f"Model updated to {status.get('current_version')}. The previous version stays on disk.")
         else:

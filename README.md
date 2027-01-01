@@ -78,6 +78,10 @@ nilabs update --rollback
 
 `nilabs update --check` writes `~/.config/nilabs/update-status.json` with the installed version, the available version, the expiry, and the check time. PointCloudCraft reads that file to show its model update banner.
 
+The check sends `check=1` and asks only for version metadata. If the watermarked model bundle is still being prepared, it reports "Update pending" and does not retry.
+
+PointCloudCraft loads the model version recorded as active by `nilabs install-local`, `nilabs update`, and `nilabs update --rollback`.
+
 The daily check is opt-in and off by default. After `nilabs install-local` finishes, it asks once whether to check daily. The default is No. Non-interactive runs and `--yes` never turn it on. Use `--schedule-updates` to turn it on without the prompt.
 
 ```bash
