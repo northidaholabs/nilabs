@@ -1,9 +1,8 @@
 name: CI
 
+# Manual only: PR checks run locally via ci/check.sh and .git/hooks/pre-push.
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
 
 jobs:
   test:
